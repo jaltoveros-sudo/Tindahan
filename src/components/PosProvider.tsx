@@ -1,0 +1,826 @@
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+import { getSupabaseConfig } from '@/lib/supabase/config';
+import { createClient } from '@/lib/supabase/client';
+import { DEMO_STAFF, createDemoSeedSnapshot } from '@/lib/demo-seed';
+import {
+  demoAdjustPonteStock,
+  demoCompletePosSale,
+  demoCreateProduct,
+  demoDispatchFeedTransfer,
+  demoOpenFeedSack,
+  demoReceiveBodegaStock,
+  demoReceiveFeedTransfer,
+  demoSettleCreditSale,
+  demoUpdateProductPricing,
+  demoUpdateStaffRole,
+  fetchSupabaseSnapshot,
+  loadDemoSnapshot,
+  resetDemoSnapshot,
+  saveDemoSnapshot,
+  supabaseAdjustPonteStock,
+  supabaseCompletePosSale,
+  supabaseCreateProduct,
+  supabaseDispatchFeedTransfer,
+  supabaseOpenFeedSack,
+  supabaseReceiveBodegaStock,
+  supabaseReceiveFeedTransfer,
+  supabaseSettleCreditSale,
+  supabaseUpdateProductPricing,
+  supabaseUpdateStaffRole,
+} from '@/lib/pos-service';
+import {
+  cacheCloudSnapshot,
+  loadCachedCloudSnapshot,
+  loadOfflineQueue,
+  saveOfflineQueue,
+} from '@/lib/offline-queue';
+import type {
+  CheckoutInput,
+  NewProductInput,
+  PaymentMethod,
+  PosSnapshot,
+  Product,
+  QueuedOfflineSale,
+  Sale,
+  StaffProfile,
+  UserRole,
+} from '@/types/pos';
+
+export interface ToastMessage {
+  id: number;
+  kind: 'success' | 'error' | 'info';
+  text: string;
+}
+
+interface PosContextValue {
+  mode: 'supabase' | 'demo';
+  isOnline: boolean;
+  offlineQueue: QueuedOfflineSale[];
+  syncOfflineQueue: () => Promise<void>;
+  loading: boolean;
+  syncing: boolean;
+  realtimeConnected: boolean;
+  user: StaffProfile | null;
+  snapshot: PosSnapshot;
+  toasts: ToastMessage[];
+  dismissToast: (id: number) => void;
+  pushToast: (kind: ToastMessage['kind'], text: string) => void;
+
+  // Auth actions
+  signInDemoRole: (role: UserRole) => void;
+  signInWithSupabase: (email: string, password: string) => Promise<void>;
+  signUpWithSupabase: (email: string, password: string, fullName: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  refresh: () => Promise<void>;
+  resetDemoData: () => void;
+
+  // Business actions
+  receiveBodegaStock: (
+    productId: number,
+    sacksQty: number,
+    supplierName: string,
+    notes: string
+  ) => Promise<void>;
+  dispatchFeedTransfer: (
+    productId: number,
+    sacksQty: number,
+    instantReceive: boolean,
+    notes: string
+  ) => Promise<void>;
+  receiveFeedTransfer: (transferId: number) => Promise<void>;
+  openFeedSack: (
+    productId: number,
+    sacksToOpen: number,
+    notes: string
+  ) => Promise<void>;
+  adjustPonteStock: (
+    productId: number,
+    movementType: 'supplier_in' | 'spoilage' | 'adjustment',
+    qtyDelta: number,
+    notes: string
+  ) => Promise<void>;
+  completePosSale: (input: CheckoutInput) => Promise<Sale | null>;
+  settleCreditSale: (
+    saleId: number,
+    method: Exclude<PaymentMethod, 'credit'>
+  ) => Promise<void>;
+  createProduct: (input: NewProductInput) => Promise<void>;
+  updateProductPricing: (
+    productId: number,
+    updates: Partial<
+      Pick<
+        Product,
+        | 'sack_price'
+        | 'half_sack_price'
+        | 'kilo_price'
+        | 'cost_per_sack'
+        | 'unit_price'
+        | 'cost_per_unit'
+        | 'low_stock_threshold'
+        | 'is_active'
+      >
+    >
+  ) => Promise<void>;
+  updateStaffRole: (
+    staffId: string,
+    role: UserRole,
+    isActive: boolean
+  ) => Promise<void>;
+}
+
+const PosContext = createContext<PosContextValue | null>(null);
+
+const DEMO_ROLE_STORAGE_KEY = 'agripos_demo_active_role_v1';
+
+export function PosProvider({ children }: { children: React.ReactNode }) {
+  const { isConfigured } = getSupabaseConfig();
+  const mode: 'supabase' | 'demo' = isConfigured ? 'supabase' : 'demo';
+
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [isOnline, setIsOnline] = useState(true);
+  const [offlineQueue, setOfflineQueue] = useState<QueuedOfflineSale[]>([]);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [user, setUser] = useState<StaffProfile | null>(null);
+  const [snapshot, setSnapshot] = useState<PosSnapshot>(() =>
+    createDemoSeedSnapshot()
+  );
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = useCallback((kind: ToastMessage['kind'], text: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const refreshSupabase = useCallback(async () => {
+    if (mode !== 'supabase') return;
+    setSyncing(true);
+    try {
+      const next = await fetchSupabaseSnapshot();
+      setSnapshot(next);
+      cacheCloudSnapshot(next);
+    } catch (err) {
+      const cached = loadCachedCloudSnapshot();
+      if (cached) {
+        setSnapshot(cached);
+      }
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to sync with Supabase'
+      );
+    } finally {
+      setSyncing(false);
+    }
+  }, [mode, pushToast]);
+
+  const syncOfflineQueue = useCallback(async () => {
+    if (mode !== 'supabase') return;
+    const queued = loadOfflineQueue();
+    if (queued.length === 0) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      pushToast('info', 'Still offline. Pending sales stay safely queued.');
+      return;
+    }
+
+    setSyncing(true);
+    const remaining: QueuedOfflineSale[] = [];
+    let syncedCount = 0;
+
+    for (const entry of queued) {
+      try {
+        await supabaseCompletePosSale(entry.input);
+        syncedCount += 1;
+      } catch {
+        remaining.push(entry);
+      }
+    }
+
+    saveOfflineQueue(remaining);
+    setOfflineQueue(remaining);
+
+    if (syncedCount > 0) {
+      await refreshSupabase();
+      pushToast(
+        'success',
+        `Synced ${syncedCount} offline sale(s) to Supabase Cloud!`
+      );
+    }
+    if (remaining.length > 0) {
+      pushToast(
+        'error',
+        `${remaining.length} queued sale(s) still waiting to sync.`
+      );
+    }
+    setSyncing(false);
+  }, [mode, refreshSupabase, pushToast]);
+
+  // Browser online/offline monitoring & auto-sync when signal returns
+  useEffect(() => {
+    setIsOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
+    setOfflineQueue(loadOfflineQueue());
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      pushToast('info', 'Internet restored — checking pending sync...');
+      if (mode === 'supabase') {
+        void syncOfflineQueue();
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      pushToast(
+        'info',
+        mode === 'supabase'
+          ? 'Connection dropped — new sales will queue locally and sync automatically.'
+          : 'Offline detected — Local Demo Mode continues uninterrupted.'
+      );
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [mode, pushToast, syncOfflineQueue]);
+
+  // Initial load: Demo or Supabase Auth + Realtime
+  useEffect(() => {
+    if (mode === 'demo') {
+      const loaded = loadDemoSnapshot();
+      setSnapshot(loaded);
+      try {
+        const savedRole = window.localStorage.getItem(
+          DEMO_ROLE_STORAGE_KEY
+        ) as UserRole | null;
+        if (savedRole) {
+          const found = loaded.staff.find((s) => s.role === savedRole);
+          setUser(found ?? DEMO_STAFF[0]);
+        } else {
+          setUser(null); // Show clean Role-Based Login screen first
+        }
+      } catch {
+        setUser(null);
+      }
+      setLoading(false);
+      return;
+    }
+
+    // Live Supabase mode
+    let active = true;
+    const supabase = createClient();
+
+    async function loadSessionAndProfile() {
+      try {
+        const {
+          data: { user: authUser },
+        } = await supabase.auth.getUser();
+
+        if (!active) return;
+
+        if (!authUser) {
+          setUser(null);
+          setLoading(false);
+          return;
+        }
+
+        const { data: profile, error } = await supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', authUser.id)
+          .single();
+
+        if (error || !profile) {
+          pushToast(
+            'error',
+            'Profile not found. Make sure 001_initial_schema.sql has been applied.'
+          );
+          setUser(null);
+          setLoading(false);
+          return;
+        }
+
+        setUser({
+          id: String(profile.id),
+          email: String(profile.email),
+          full_name: String(profile.full_name),
+          role: profile.role as UserRole,
+          branch_code: profile.branch_code ?? null,
+          is_active: Boolean(profile.is_active),
+        });
+
+        const next = await fetchSupabaseSnapshot();
+        if (active) {
+          setSnapshot(next);
+        }
+      } catch (err) {
+        if (active) {
+          pushToast(
+            'error',
+            err instanceof Error ? err.message : 'Failed to connect to Supabase'
+          );
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    loadSessionAndProfile();
+
+    const {
+      data: { subscription: authSub },
+    } = supabase.auth.onAuthStateChange(() => {
+      loadSessionAndProfile();
+    });
+
+    return () => {
+      active = false;
+      authSub.unsubscribe();
+    };
+  }, [mode, pushToast]);
+
+  // Realtime subscription when signed in on Supabase mode
+  useEffect(() => {
+    if (mode !== 'supabase' || !user) {
+      setRealtimeConnected(false);
+      return;
+    }
+
+    const supabase = createClient();
+    const channel = supabase
+      .channel('agripos-live-sync')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'inventory_balances' },
+        () => {
+          refreshSupabase();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'stock_transfers' },
+        () => {
+          refreshSupabase();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'sales' },
+        () => {
+          refreshSupabase();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'products' },
+        () => {
+          refreshSupabase();
+        }
+      )
+      .subscribe((status: string) => {
+        setRealtimeConnected(status === 'SUBSCRIBED');
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+      setRealtimeConnected(false);
+    };
+  }, [mode, user, refreshSupabase]);
+
+  const signInDemoRole = useCallback(
+    (role: UserRole) => {
+      const found =
+        snapshot.staff.find((s) => s.role === role) ??
+        DEMO_STAFF.find((s) => s.role === role) ??
+        DEMO_STAFF[0];
+      setUser(found);
+      try {
+        window.localStorage.setItem(DEMO_ROLE_STORAGE_KEY, found.role);
+      } catch {
+        // ignore
+      }
+      pushToast('info', `Signed in as ${found.full_name}`);
+    },
+    [snapshot.staff, pushToast]
+  );
+
+  const signInWithSupabase = useCallback(
+    async (email: string, password: string) => {
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (error) throw new Error(error.message);
+      pushToast('success', 'Signed in to AgriPOS Cloud');
+    },
+    [pushToast]
+  );
+
+  const signUpWithSupabase = useCallback(
+    async (email: string, password: string, fullName: string) => {
+      const supabase = createClient();
+      const { error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: {
+          data: { full_name: fullName.trim() },
+        },
+      });
+      if (error) throw new Error(error.message);
+      pushToast(
+        'success',
+        'Account created! Check email confirmation if enabled, or sign in.'
+      );
+    },
+    [pushToast]
+  );
+
+  const signOut = useCallback(async () => {
+    if (mode === 'supabase') {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+    } else {
+      try {
+        window.localStorage.removeItem(DEMO_ROLE_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    setUser(null);
+    pushToast('info', 'Signed out');
+  }, [mode, pushToast]);
+
+  const refresh = useCallback(async () => {
+    if (mode === 'supabase') {
+      await refreshSupabase();
+    } else {
+      setSnapshot(loadDemoSnapshot());
+    }
+  }, [mode, refreshSupabase]);
+
+  const resetDemoData = useCallback(() => {
+    if (mode !== 'demo') return;
+    const fresh = resetDemoSnapshot();
+    setSnapshot(fresh);
+    pushToast('info', 'Demo data reset to fresh sample stock & sales');
+  }, [mode, pushToast]);
+
+  const commitDemo = useCallback(
+    (updater: (prev: PosSnapshot) => PosSnapshot) => {
+      setSnapshot((prev) => {
+        const next = updater(prev);
+        saveDemoSnapshot(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const receiveBodegaStock = useCallback(
+    async (
+      productId: number,
+      sacksQty: number,
+      supplierName: string,
+      notes: string
+    ) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseReceiveBodegaStock(productId, sacksQty, supplierName, notes);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoReceiveBodegaStock(prev, user, productId, sacksQty, supplierName, notes)
+        );
+      }
+      pushToast('success', `Added +${sacksQty} sack(s) to Bodega warehouse`);
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const dispatchFeedTransfer = useCallback(
+    async (
+      productId: number,
+      sacksQty: number,
+      instantReceive: boolean,
+      notes: string
+    ) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseDispatchFeedTransfer(productId, sacksQty, instantReceive, notes);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoDispatchFeedTransfer(prev, user, productId, sacksQty, instantReceive, notes)
+        );
+      }
+      pushToast(
+        'success',
+        instantReceive
+          ? `Transferred ${sacksQty} sack(s) from Bodega directly into Panay`
+          : `Dispatched ${sacksQty} sack(s) to Panay (awaiting confirmation)`
+      );
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const receiveFeedTransfer = useCallback(
+    async (transferId: number) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseReceiveFeedTransfer(transferId);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoReceiveFeedTransfer(prev, user, transferId));
+      }
+      pushToast('success', 'Transfer confirmed! Sealed sacks added to Panay stock.');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const openFeedSack = useCallback(
+    async (productId: number, sacksToOpen: number, notes: string) => {
+      if (!user) throw new Error('Not signed in');
+      const prod = snapshot.products.find((p) => p.id === productId);
+      if (mode === 'supabase') {
+        await supabaseOpenFeedSack(productId, sacksToOpen, notes);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoOpenFeedSack(prev, user, productId, sacksToOpen, notes)
+        );
+      }
+      const kgAdded = sacksToOpen * (prod?.kg_per_sack ?? 50);
+      pushToast(
+        'success',
+        `Opened ${sacksToOpen} sack(s) → +${kgAdded} kg ready for per-kilo sales`
+      );
+    },
+    [user, snapshot.products, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const adjustPonteStock = useCallback(
+    async (
+      productId: number,
+      movementType: 'supplier_in' | 'spoilage' | 'adjustment',
+      qtyDelta: number,
+      notes: string
+    ) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseAdjustPonteStock(productId, movementType, qtyDelta, notes);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoAdjustPonteStock(prev, user, productId, movementType, qtyDelta, notes)
+        );
+      }
+      pushToast(
+        'success',
+        movementType === 'spoilage'
+          ? 'Spoilage recorded and deducted from Ponte stock'
+          : 'Ponte vegetable inventory updated'
+      );
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const completePosSale = useCallback(
+    async (input: CheckoutInput): Promise<Sale | null> => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        const currentlyOffline =
+          typeof navigator !== 'undefined' && !navigator.onLine;
+        if (!currentlyOffline) {
+          try {
+            const saleId = await supabaseCompletePosSale(input);
+            const fresh = await fetchSupabaseSnapshot();
+            setSnapshot(fresh);
+            cacheCloudSnapshot(fresh);
+            const created =
+              fresh.sales.find((s) => s.id === saleId) ?? fresh.sales[0] ?? null;
+            pushToast(
+              'success',
+              `Sale completed (${created?.receipt_no ?? 'OK'})`
+            );
+            return created;
+          } catch (err) {
+            // Queue locally only on connectivity/fetch failure, rethrow real stock validation errors
+            const msg = err instanceof Error ? err.message : '';
+            const isNetworkError =
+              msg.toLowerCase().includes('fetch') ||
+              msg.toLowerCase().includes('network') ||
+              (typeof navigator !== 'undefined' && !navigator.onLine);
+            if (!isNetworkError) throw err;
+          }
+        }
+
+        // Offline fallback: apply optimistic local stock update & queue for Supabase sync
+        const optimistic = demoCompletePosSale(snapshot, user, input);
+        const queuedSale: Sale = {
+          ...optimistic.sale,
+          receipt_no: `OFF-${optimistic.sale.receipt_no}`,
+          notes: [optimistic.sale.notes, 'Queued offline — pending cloud sync']
+            .filter(Boolean)
+            .join(' • '),
+        };
+        const updatedSnapshot: PosSnapshot = {
+          ...optimistic.snapshot,
+          sales: [queuedSale, ...snapshot.sales],
+        };
+        setSnapshot(updatedSnapshot);
+        cacheCloudSnapshot(updatedSnapshot);
+
+        const nextQueue: QueuedOfflineSale[] = [
+          ...loadOfflineQueue(),
+          {
+            local_id: queuedSale.receipt_no,
+            queued_at: new Date().toISOString(),
+            input,
+            preview_receipt_no: queuedSale.receipt_no,
+            preview_total: queuedSale.total,
+          },
+        ];
+        saveOfflineQueue(nextQueue);
+        setOfflineQueue(nextQueue);
+        pushToast(
+          'info',
+          `Saved offline (${queuedSale.receipt_no}) — will auto-sync when internet returns.`
+        );
+        return queuedSale;
+      } else {
+        const result = demoCompletePosSale(snapshot, user, input);
+        setSnapshot(result.snapshot);
+        saveDemoSnapshot(result.snapshot);
+        if (result.autoOpenedNotes.length > 0) {
+          pushToast('info', result.autoOpenedNotes[0]);
+        }
+        pushToast('success', `Sale completed (${result.sale.receipt_no})`);
+        return result.sale;
+      }
+    },
+    [user, mode, snapshot, pushToast]
+  );
+
+  const settleCreditSale = useCallback(
+    async (saleId: number, method: Exclude<PaymentMethod, 'credit'>) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseSettleCreditSale(saleId, method);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoSettleCreditSale(prev, user, saleId, method));
+      }
+      pushToast('success', `Credit sale settled via ${method.toUpperCase()}`);
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const createProduct = useCallback(
+    async (input: NewProductInput) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseCreateProduct(input);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoCreateProduct(prev, user, input));
+      }
+      pushToast('success', `Added "${input.name}" to catalog`);
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const updateProductPricing = useCallback(
+    async (
+      productId: number,
+      updates: Partial<
+        Pick<
+          Product,
+          | 'sack_price'
+          | 'half_sack_price'
+          | 'kilo_price'
+          | 'cost_per_sack'
+          | 'unit_price'
+          | 'cost_per_unit'
+          | 'low_stock_threshold'
+          | 'is_active'
+        >
+      >
+    ) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseUpdateProductPricing(productId, updates);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoUpdateProductPricing(prev, user, productId, updates)
+        );
+      }
+      pushToast('success', 'Product pricing updated');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const updateStaffRole = useCallback(
+    async (staffId: string, role: UserRole, isActive: boolean) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseUpdateStaffRole(staffId, role, isActive);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoUpdateStaffRole(prev, user, staffId, role, isActive)
+        );
+      }
+      pushToast('success', 'Staff role permissions updated');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const value = useMemo<PosContextValue>(
+    () => ({
+      mode,
+      isOnline,
+      offlineQueue,
+      syncOfflineQueue,
+      loading,
+      syncing,
+      realtimeConnected,
+      user,
+      snapshot,
+      toasts,
+      dismissToast,
+      pushToast,
+      signInDemoRole,
+      signInWithSupabase,
+      signUpWithSupabase,
+      signOut,
+      refresh,
+      resetDemoData,
+      receiveBodegaStock,
+      dispatchFeedTransfer,
+      receiveFeedTransfer,
+      openFeedSack,
+      adjustPonteStock,
+      completePosSale,
+      settleCreditSale,
+      createProduct,
+      updateProductPricing,
+      updateStaffRole,
+    }),
+    [
+      mode,
+      isOnline,
+      offlineQueue,
+      syncOfflineQueue,
+      loading,
+      syncing,
+      realtimeConnected,
+      user,
+      snapshot,
+      toasts,
+      dismissToast,
+      pushToast,
+      signInDemoRole,
+      signInWithSupabase,
+      signUpWithSupabase,
+      signOut,
+      refresh,
+      resetDemoData,
+      receiveBodegaStock,
+      dispatchFeedTransfer,
+      receiveFeedTransfer,
+      openFeedSack,
+      adjustPonteStock,
+      completePosSale,
+      settleCreditSale,
+      createProduct,
+      updateProductPricing,
+      updateStaffRole,
+    ]
+  );
+
+  return <PosContext.Provider value={value}>{children}</PosContext.Provider>;
+}
+
+export function usePos() {
+  const ctx = useContext(PosContext);
+  if (!ctx) throw new Error('usePos must be used inside PosProvider');
+  return ctx;
+}

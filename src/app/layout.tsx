@@ -1,0 +1,30 @@
+import type { Metadata } from 'next';
+import { Inter } from 'next/font/google';
+import { PosProvider } from '@/components/PosProvider';
+import './globals.css';
+
+const inter = Inter({
+  subsets: ['latin'],
+  variable: '--font-inter',
+  display: 'swap',
+});
+
+export const metadata: Metadata = {
+  title: 'AgriPOS Unified — Panay Feeds • Bodega Warehouse • Ponte Vegetables',
+  description:
+    'Unified multi-branch Point of Sale and Inventory system for Panay Feeds Store, Bodega Feeds Warehouse, and Ponte Fresh Vegetables Market.',
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en" className={inter.variable}>
+      <body className="antialiased">
+        <PosProvider>{children}</PosProvider>
+      </body>
+    </html>
+  );
+}

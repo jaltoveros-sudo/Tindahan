@@ -1,0 +1,700 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import { Download, Search, X } from 'lucide-react';
+import { usePos } from '@/components/PosProvider';
+import { exportRowsToCsv, formatDateTime, formatPeso, formatQty, round2 } from '@/lib/format';
+import type { Product } from '@/types/pos';
+
+type BodegaSubTab = 'stock' | 'transfers' | 'ledger';
+
+export function BodegaWarehouse() {
+  const { snapshot, receiveBodegaStock, dispatchFeedTransfer, pushToast } = usePos();
+  const [subTab, setSubTab] = useState<BodegaSubTab>('stock');
+  const [search, setSearch] = useState('');
+
+  const [stockInProduct, setStockInProduct] = useState<Product | null>(null);
+  const [stockInQty, setStockInQty] = useState('20');
+  const [supplierName, setSupplierName] = useState('');
+  const [stockInNotes, setStockInNotes] = useState('');
+
+  const [transferProduct, setTransferProduct] = useState<Product | null>(null);
+  const [transferQty, setTransferQty] = useState('5');
+  const [instantReceive, setInstantReceive] = useState(false);
+  const [transferNotes, setTransferNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const feedProducts = useMemo(
+    () => snapshot.products.filter((p) => p.product_line === 'feeds' && p.is_active),
+    [snapshot.products]
+  );
+
+  const productMap = useMemo(
+    () => new Map(snapshot.products.map((p) => [p.id, p])),
+    [snapshot.products]
+  );
+
+  const balanceByBranch = useMemo(() => {
+    const bodega = new Map<number, number>();
+    const panay = new Map<number, { whole_sacks: number; loose_kg: number }>();
+    for (const b of snapshot.balances) {
+      if (b.branch_code === 'bodega') bodega.set(b.product_id, b.whole_sacks);
+      if (b.branch_code === 'panay')
+        panay.set(b.product_id, { whole_sacks: b.whole_sacks, loose_kg: b.loose_kg });
+    }
+    return { bodega, panay };
+  }, [snapshot.balances]);
+
+  const kpis = useMemo(() => {
+    let totalSacks = 0;
+    let totalKg = 0;
+    let stockValue = 0;
+    let lowCount = 0;
+    for (const p of feedProducts) {
+      const sacks = balanceByBranch.bodega.get(p.id) ?? 0;
+      totalSacks += sacks;
+      totalKg += sacks * (p.kg_per_sack ?? 50);
+      stockValue += sacks * (p.cost_per_sack ?? 0);
+      if (sacks <= p.low_stock_threshold) lowCount += 1;
+    }
+    const inTransit = snapshot.transfers.filter((t) => t.status === 'in_transit').length;
+    return {
+      totalSacks: round2(totalSacks),
+      totalKg: round2(totalKg),
+      stockValue: round2(stockValue),
+      lowCount,
+      inTransit,
+    };
+  }, [feedProducts, balanceByBranch, snapshot.transfers]);
+
+  const filteredFeeds = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return feedProducts;
+    return feedProducts.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.sku.toLowerCase().includes(q) ||
+        (p.brand ?? '').toLowerCase().includes(q)
+    );
+  }, [feedProducts, search]);
+
+  const feedMovements = useMemo(
+    () =>
+      snapshot.movements.filter(
+        (m) => m.branch_code === 'bodega' || m.branch_code === 'panay'
+      ),
+    [snapshot.movements]
+  );
+
+  async function submitStockIn(e: React.FormEvent) {
+    e.preventDefault();
+    if (!stockInProduct) return;
+    setBusy(true);
+    try {
+      await receiveBodegaStock(
+        stockInProduct.id,
+        Number(stockInQty),
+        supplierName,
+        stockInNotes
+      );
+      setStockInProduct(null);
+      setStockInQty('20');
+      setSupplierName('');
+      setStockInNotes('');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Stock-in failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitTransfer(e: React.FormEvent) {
+    e.preventDefault();
+    if (!transferProduct) return;
+    setBusy(true);
+    try {
+      await dispatchFeedTransfer(
+        transferProduct.id,
+        Number(transferQty),
+        instantReceive,
+        transferNotes
+      );
+      setTransferProduct(null);
+      setTransferQty('5');
+      setInstantReceive(false);
+      setTransferNotes('');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Transfer failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleExportLedger() {
+    exportRowsToCsv(
+      'bodega-feeds-ledger.csv',
+      feedMovements.map((m) => ({
+        date: m.created_at,
+        branch: m.branch_code,
+        product: productMap.get(m.product_id)?.name ?? m.product_id,
+        type: m.movement_type,
+        sacks_delta: m.sacks_delta,
+        kg_delta: m.kg_delta,
+        reference: m.reference_no ?? '',
+        actor: m.actor_name,
+        notes: m.notes ?? '',
+      }))
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Clean Editorial Header */}
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="h-2.5 w-2.5 rounded-full bg-blue-600" />
+            <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
+              Bodega · Warehouse
+            </h1>
+          </div>
+          <p className="mt-1 text-sm text-slate-500">
+            Bulk feeds stock, supplier deliveries, and transfers to Panay.
+          </p>
+        </div>
+
+        <div className="inline-flex self-start rounded-lg bg-slate-200/70 p-0.5 text-xs">
+          {(
+            [
+              ['stock', 'Inventory'],
+              ['transfers', `Transfers (${snapshot.transfers.length})`],
+              ['ledger', 'Audit Ledger'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSubTab(id)}
+              className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+                subTab === id
+                  ? 'bg-white font-semibold text-slate-950 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Unified 4-Metric Hairline Strip */}
+      <div className="grid grid-cols-2 divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-white lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Sealed Stock</p>
+          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+            {formatQty(kpis.totalSacks)}{' '}
+            <span className="text-sm font-normal text-slate-400">sacks</span>
+          </p>
+          <p className="mt-0.5 text-xs tabular-nums text-slate-400">
+            {formatQty(kpis.totalKg)} kg total
+          </p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Cost Valuation</p>
+          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+            {formatPeso(kpis.stockValue)}
+          </p>
+          <p className="mt-0.5 text-xs text-slate-400">Supplier cost basis</p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">In Transit</p>
+          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-amber-600">
+            {kpis.inTransit}
+          </p>
+          <p className="mt-0.5 text-xs text-slate-400">Awaiting Panay receipt</p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Low Stock</p>
+          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-rose-600">
+            {kpis.lowCount}
+          </p>
+          <p className="mt-0.5 text-xs text-slate-400">Needs reorder</p>
+        </div>
+      </div>
+
+      {/* SUB-TAB 1: STOCK */}
+      {subTab === 'stock' ? (
+        <div className="rounded-xl border border-slate-200/80 bg-white p-5">
+          <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Bodega vs. Panay Stock Levels
+            </h2>
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter feeds..."
+                className="h-9 w-full rounded-lg border border-slate-200 pr-3 pl-9 text-xs text-slate-900 outline-none focus:border-slate-400"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
+                  <th className="pb-2.5 pr-3">Feed</th>
+                  <th className="pb-2.5 pr-3">Wt.</th>
+                  <th className="pb-2.5 pr-3">Bodega</th>
+                  <th className="pb-2.5 pr-3">Panay Counter</th>
+                  <th className="pb-2.5 pr-3 text-right">Value</th>
+                  <th className="pb-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredFeeds.map((p) => {
+                  const bodegaSacks = balanceByBranch.bodega.get(p.id) ?? 0;
+                  const panay = balanceByBranch.panay.get(p.id) ?? {
+                    whole_sacks: 0,
+                    loose_kg: 0,
+                  };
+                  const bodegaLow = bodegaSacks <= p.low_stock_threshold;
+                  const panayLow =
+                    panay.whole_sacks <=
+                    Math.max(3, Math.floor(p.low_stock_threshold / 2));
+
+                  return (
+                    <tr key={p.id} className="hover:bg-slate-50/60">
+                      <td className="py-3.5 pr-3">
+                        <div className="font-medium text-slate-900">{p.name}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {p.sku} · {p.brand || p.category}
+                        </div>
+                      </td>
+                      <td className="py-3.5 pr-3 whitespace-nowrap tabular-nums text-slate-500">
+                        {p.kg_per_sack} kg
+                      </td>
+                      <td className="py-3.5 pr-3 whitespace-nowrap tabular-nums">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`font-semibold ${
+                              bodegaLow ? 'text-rose-600' : 'text-slate-950'
+                            }`}
+                          >
+                            {formatQty(bodegaSacks)} sacks
+                          </span>
+                          {bodegaLow ? (
+                            <span className="rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-600">
+                              Reorder
+                            </span>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td className="py-3.5 pr-3 whitespace-nowrap tabular-nums">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-slate-800">
+                            {formatQty(panay.whole_sacks)} sacks
+                          </span>
+                          <span className="text-slate-400">
+                            · {formatQty(panay.loose_kg)} kg
+                          </span>
+                          {panayLow ? (
+                            <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700">
+                              Refill
+                            </span>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td className="py-3.5 pr-3 text-right whitespace-nowrap tabular-nums">
+                        <div className="font-medium text-slate-900">
+                          {formatPeso(bodegaSacks * (p.cost_per_sack ?? 0))}
+                        </div>
+                        <div className="text-[11px] text-slate-400">
+                          {formatPeso(p.cost_per_sack ?? 0)}/sack
+                        </div>
+                      </td>
+                      <td className="py-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setStockInProduct(p)}
+                            className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-slate-400 hover:text-slate-950"
+                          >
+                            + Stock In
+                          </button>
+                          <button
+                            type="button"
+                            disabled={bodegaSacks <= 0}
+                            onClick={() => setTransferProduct(p)}
+                            className="min-h-8 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-35"
+                          >
+                            To Panay
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {/* SUB-TAB 2: TRANSFERS */}
+      {subTab === 'transfers' ? (
+        <div className="rounded-xl border border-slate-200/80 bg-white p-5">
+          <h2 className="text-sm font-semibold text-slate-900">
+            Bodega → Panay Transfer Log
+          </h2>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
+                  <th className="pb-2.5 pr-3">Transfer</th>
+                  <th className="pb-2.5 pr-3">Feed</th>
+                  <th className="pb-2.5 pr-3">Qty</th>
+                  <th className="pb-2.5 pr-3">Dispatched</th>
+                  <th className="pb-2.5 pr-3">Received</th>
+                  <th className="pb-2.5">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {snapshot.transfers.map((t) => (
+                  <tr key={t.id}>
+                    <td className="py-3.5 pr-3 font-mono text-slate-700">
+                      {t.transfer_no}
+                    </td>
+                    <td className="py-3.5 pr-3 font-medium text-slate-900">
+                      {productMap.get(t.product_id)?.name ?? `#${t.product_id}`}
+                      {t.notes ? (
+                        <div className="text-[11px] font-normal text-slate-400">
+                          {t.notes}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="py-3.5 pr-3 font-semibold tabular-nums text-slate-900">
+                      {formatQty(t.sacks_qty)} sacks
+                    </td>
+                    <td className="py-3.5 pr-3 text-slate-500">
+                      <div>{t.created_by_name}</div>
+                      <div className="text-[11px] text-slate-400">
+                        {formatDateTime(t.created_at)}
+                      </div>
+                    </td>
+                    <td className="py-3.5 pr-3 text-slate-500">
+                      {t.received_by_name ? (
+                        <>
+                          <div>{t.received_by_name}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {t.received_at ? formatDateTime(t.received_at) : ''}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-slate-300">—</span>
+                      )}
+                    </td>
+                    <td className="py-3.5">
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          t.status === 'in_transit'
+                            ? 'bg-amber-50 text-amber-700'
+                            : 'bg-emerald-50 text-emerald-700'
+                        }`}
+                      >
+                        {t.status === 'in_transit' ? 'In Transit' : 'Received'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {/* SUB-TAB 3: LEDGER */}
+      {subTab === 'ledger' ? (
+        <div className="rounded-xl border border-slate-200/80 bg-white p-5">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Feeds Audit Ledger
+            </h2>
+            <button
+              type="button"
+              onClick={handleExportLedger}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" /> Export CSV
+            </button>
+          </div>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
+                  <th className="pb-2.5 pr-3">Date</th>
+                  <th className="pb-2.5 pr-3">Branch</th>
+                  <th className="pb-2.5 pr-3">Type</th>
+                  <th className="pb-2.5 pr-3">Product</th>
+                  <th className="pb-2.5 pr-3">Delta</th>
+                  <th className="pb-2.5">Actor</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {feedMovements.slice(0, 50).map((m) => (
+                  <tr key={m.id}>
+                    <td className="py-3 pr-3 whitespace-nowrap text-slate-400">
+                      {formatDateTime(m.created_at)}
+                    </td>
+                    <td className="py-3 pr-3">
+                      <span className="inline-flex items-center gap-1.5 capitalize text-slate-600">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            m.branch_code === 'bodega'
+                              ? 'bg-blue-600'
+                              : 'bg-amber-500'
+                          }`}
+                        />
+                        {m.branch_code}
+                      </span>
+                    </td>
+                    <td className="py-3 pr-3 text-slate-500">
+                      {m.movement_type.replace('_', ' ')}
+                    </td>
+                    <td className="py-3 pr-3 font-medium text-slate-900">
+                      {productMap.get(m.product_id)?.name ?? `#${m.product_id}`}
+                    </td>
+                    <td className="py-3 pr-3 whitespace-nowrap font-semibold tabular-nums">
+                      {m.sacks_delta !== 0 ? (
+                        <span
+                          className={
+                            m.sacks_delta > 0 ? 'text-emerald-700' : 'text-rose-600'
+                          }
+                        >
+                          {m.sacks_delta > 0 ? '+' : ''}
+                          {formatQty(m.sacks_delta)} sacks{' '}
+                        </span>
+                      ) : null}
+                      {m.kg_delta !== 0 ? (
+                        <span
+                          className={
+                            m.kg_delta > 0 ? 'text-emerald-700' : 'text-rose-600'
+                          }
+                        >
+                          {m.kg_delta > 0 ? '+' : ''}
+                          {formatQty(m.kg_delta)} kg
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="py-3 text-slate-500">
+                      <div>{m.actor_name}</div>
+                      {m.notes ? (
+                        <div className="text-[11px] text-slate-400">{m.notes}</div>
+                      ) : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      {/* MODAL: STOCK IN */}
+      {stockInProduct ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={submitStockIn}
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Receive Bodega Delivery
+              </h3>
+              <button
+                type="button"
+                onClick={() => setStockInProduct(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3.5 text-sm">
+              <div className="rounded-lg border border-slate-100 bg-[#FAFBFD] p-3">
+                <p className="font-semibold text-slate-900">
+                  {stockInProduct.name}
+                </p>
+                <p className="text-xs tabular-nums text-slate-500">
+                  Current Bodega:{' '}
+                  {formatQty(balanceByBranch.bodega.get(stockInProduct.id) ?? 0)}{' '}
+                  sacks ({stockInProduct.kg_per_sack} kg/sack)
+                </p>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Sacks Received
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  required
+                  value={stockInQty}
+                  onChange={(e) => setStockInQty(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Supplier
+                </label>
+                <input
+                  type="text"
+                  value={supplierName}
+                  onChange={(e) => setSupplierName(e.target.value)}
+                  placeholder="e.g. San Miguel Feeds Depot"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  DR # / Notes
+                </label>
+                <input
+                  type="text"
+                  value={stockInNotes}
+                  onChange={(e) => setStockInNotes(e.target.value)}
+                  placeholder="Optional delivery note"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setStockInProduct(null)}
+                className="min-h-10 rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-10 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {busy ? 'Saving...' : 'Confirm Stock-In'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {/* MODAL: TRANSFER TO PANAY */}
+      {transferProduct ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={submitTransfer}
+            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Transfer: Bodega → Panay
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTransferProduct(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3.5 text-sm">
+              <div className="rounded-lg border border-slate-100 bg-[#FAFBFD] p-3">
+                <p className="font-semibold text-slate-900">
+                  {transferProduct.name}
+                </p>
+                <div className="mt-1 flex justify-between text-xs tabular-nums text-slate-500">
+                  <span>
+                    Bodega:{' '}
+                    <strong className="text-slate-900">
+                      {formatQty(balanceByBranch.bodega.get(transferProduct.id) ?? 0)}{' '}
+                      sacks
+                    </strong>
+                  </span>
+                  <span>
+                    Panay:{' '}
+                    <strong className="text-slate-900">
+                      {formatQty(
+                        balanceByBranch.panay.get(transferProduct.id)?.whole_sacks ?? 0
+                      )}{' '}
+                      sacks
+                    </strong>
+                  </span>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Sacks to Transfer
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  max={balanceByBranch.bodega.get(transferProduct.id) ?? 1}
+                  step="1"
+                  required
+                  value={transferQty}
+                  onChange={(e) => setTransferQty(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-3">
+                <input
+                  type="checkbox"
+                  checked={instantReceive}
+                  onChange={(e) => setInstantReceive(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-slate-900"
+                />
+                <span className="text-xs text-slate-600">
+                  <strong className="block font-semibold text-slate-900">
+                    Instant Receive at Panay
+                  </strong>
+                  Check if already unloaded; otherwise Panay confirms upon arrival.
+                </span>
+              </label>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Dispatch Notes
+                </label>
+                <input
+                  type="text"
+                  value={transferNotes}
+                  onChange={(e) => setTransferNotes(e.target.value)}
+                  placeholder="e.g. Loaded on multicab"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setTransferProduct(null)}
+                className="min-h-10 rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="min-h-10 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {busy ? 'Transferring...' : 'Dispatch Transfer'}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+    </div>
+  );
+}

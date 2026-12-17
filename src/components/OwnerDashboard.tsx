@@ -1,0 +1,459 @@
+'use client';
+
+import React, { useMemo } from 'react';
+import { ArrowRight } from 'lucide-react';
+import { usePos } from '@/components/PosProvider';
+import {
+  formatDateTime,
+  formatPeso,
+  formatQty,
+  isSameManilaDay,
+  round2,
+} from '@/lib/format';
+import type { Sale, WorkspaceTab } from '@/types/pos';
+
+interface OwnerDashboardProps {
+  onNavigate: (tab: WorkspaceTab) => void;
+  onViewReceipt: (sale: Sale) => void;
+}
+
+export function OwnerDashboard({
+  onNavigate,
+  onViewReceipt,
+}: OwnerDashboardProps) {
+  const { snapshot } = usePos();
+
+  const metrics = useMemo(() => {
+    const productMap = new Map(snapshot.products.map((p) => [p.id, p]));
+    const todaySales = snapshot.sales.filter((s) => isSameManilaDay(s.created_at));
+
+    let panayTodayRev = 0;
+    let panayTodayProfit = 0;
+    let panayCount = 0;
+    let ponteTodayRev = 0;
+    let ponteTodayProfit = 0;
+    let ponteCount = 0;
+
+    for (const s of todaySales) {
+      if (s.branch_code === 'panay') {
+        panayTodayRev += s.total;
+        panayTodayProfit += s.total_profit;
+        panayCount += 1;
+      } else {
+        ponteTodayRev += s.total;
+        ponteTodayProfit += s.total_profit;
+        ponteCount += 1;
+      }
+    }
+
+    const unpaidSales = snapshot.sales.filter((s) => s.payment_status === 'unpaid');
+    const unpaidTotal = unpaidSales.reduce((sum, s) => sum + s.total, 0);
+
+    let bodegaSacks = 0;
+    let bodegaValue = 0;
+    let panaySacks = 0;
+    let panayLooseKg = 0;
+    let ponteItemsInStock = 0;
+
+    const lowStockAlerts: Array<{
+      branch: 'bodega' | 'panay' | 'ponte';
+      productName: string;
+      currentLabel: string;
+    }> = [];
+
+    for (const b of snapshot.balances) {
+      const p = productMap.get(b.product_id);
+      if (!p || !p.is_active) continue;
+
+      if (b.branch_code === 'bodega') {
+        bodegaSacks += b.whole_sacks;
+        bodegaValue += b.whole_sacks * (p.cost_per_sack ?? 0);
+        if (b.whole_sacks <= p.low_stock_threshold) {
+          lowStockAlerts.push({
+            branch: 'bodega',
+            productName: p.name,
+            currentLabel: `${formatQty(b.whole_sacks)} sacks`,
+          });
+        }
+      } else if (b.branch_code === 'panay') {
+        panaySacks += b.whole_sacks;
+        panayLooseKg += b.loose_kg;
+        if (b.whole_sacks <= Math.max(3, Math.floor(p.low_stock_threshold / 2))) {
+          lowStockAlerts.push({
+            branch: 'panay',
+            productName: p.name,
+            currentLabel: `${formatQty(b.whole_sacks)} sacks · ${formatQty(b.loose_kg)} kg`,
+          });
+        }
+      } else if (b.branch_code === 'ponte') {
+        if (b.unit_qty > 0) ponteItemsInStock += 1;
+        if (b.unit_qty <= p.low_stock_threshold) {
+          lowStockAlerts.push({
+            branch: 'ponte',
+            productName: p.name,
+            currentLabel: `${formatQty(b.unit_qty)} ${p.veg_unit ?? ''}`,
+          });
+        }
+      }
+    }
+
+    const inTransitCount = snapshot.transfers.filter(
+      (t) => t.status === 'in_transit'
+    ).length;
+
+    return {
+      combinedTodayRev: round2(panayTodayRev + ponteTodayRev),
+      combinedTodayProfit: round2(panayTodayProfit + ponteTodayProfit),
+      panayTodayRev: round2(panayTodayRev),
+      panayTodayProfit: round2(panayTodayProfit),
+      panayCount,
+      ponteTodayRev: round2(ponteTodayRev),
+      ponteTodayProfit: round2(ponteTodayProfit),
+      ponteCount,
+      unpaidTotal: round2(unpaidTotal),
+      unpaidCount: unpaidSales.length,
+      bodegaSacks: round2(bodegaSacks),
+      bodegaValue: round2(bodegaValue),
+      panaySacks: round2(panaySacks),
+      panayLooseKg: round2(panayLooseKg),
+      ponteItemsInStock,
+      lowStockAlerts,
+      inTransitCount,
+    };
+  }, [snapshot]);
+
+  return (
+    <div className="space-y-7">
+      {/* Editorial Header */}
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
+            Overview
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            Unified daily performance across Panay, Bodega, and Ponte.
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('closing')}
+            className="min-h-9 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
+          >
+            Cash Count / Z-Read
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('panay')}
+            className="min-h-9 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
+          >
+            Open POS
+          </button>
+        </div>
+      </div>
+
+      {/* Unified 4-Metric Hairline Strip */}
+      <div className="grid grid-cols-2 divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-white lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Sales Today</p>
+          <p className="mt-2 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+            {formatPeso(metrics.combinedTodayRev)}
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            {metrics.panayCount + metrics.ponteCount} transactions
+          </p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Est. Gross Profit</p>
+          <p className="mt-2 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-emerald-700">
+            {formatPeso(metrics.combinedTodayProfit)}
+          </p>
+          <p className="mt-1 text-xs text-slate-400">Combined net margin</p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Bodega Valuation</p>
+          <p className="mt-2 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+            {formatPeso(metrics.bodegaValue)}
+          </p>
+          <p className="mt-1 text-xs tabular-nums text-slate-400">
+            {formatQty(metrics.bodegaSacks)} sealed sacks
+          </p>
+        </div>
+        <div className="p-5">
+          <p className="text-xs font-medium text-slate-500">Unpaid Utang</p>
+          <p className="mt-2 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-rose-600">
+            {formatPeso(metrics.unpaidTotal)}
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            {metrics.unpaidCount} open account(s)
+          </p>
+        </div>
+      </div>
+
+      {/* Serene Three-Branch Summary Cards */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        {/* PANAY */}
+        <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-5">
+          <div>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Panay · Feeds POS
+                </h2>
+              </div>
+              <span className="text-[11px] font-medium text-slate-400">
+                {metrics.panayCount} sales
+              </span>
+            </div>
+            <p className="mt-4 text-xl font-semibold tracking-tight tabular-nums text-slate-950">
+              {formatPeso(metrics.panayTodayRev)}
+            </p>
+            <div className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Est. Profit</span>
+                <span className="font-medium tabular-nums text-emerald-700">
+                  {formatPeso(metrics.panayTodayProfit)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Counter Stock</span>
+                <span className="font-medium tabular-nums text-slate-800">
+                  {formatQty(metrics.panaySacks)} sacks ·{' '}
+                  {formatQty(metrics.panayLooseKg)} kg
+                </span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('panay')}
+            className="mt-5 flex min-h-9 w-full items-center justify-between rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-900 hover:bg-slate-900 hover:text-white"
+          >
+            <span>Open Panay POS</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* BODEGA */}
+        <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-5">
+          <div>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-blue-600" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Bodega · Warehouse
+                </h2>
+              </div>
+              {metrics.inTransitCount > 0 ? (
+                <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                  {metrics.inTransitCount} in transit
+                </span>
+              ) : (
+                <span className="text-[11px] font-medium text-slate-400">
+                  All synced
+                </span>
+              )}
+            </div>
+            <p className="mt-4 text-xl font-semibold tracking-tight tabular-nums text-slate-950">
+              {formatQty(metrics.bodegaSacks)}{' '}
+              <span className="text-sm font-normal text-slate-400">sacks</span>
+            </p>
+            <div className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Inventory Value</span>
+                <span className="font-medium tabular-nums text-slate-800">
+                  {formatPeso(metrics.bodegaValue)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Transfers to Panay</span>
+                <span className="font-medium text-slate-800">
+                  {metrics.inTransitCount} pending
+                </span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('bodega')}
+            className="mt-5 flex min-h-9 w-full items-center justify-between rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-900 hover:bg-slate-900 hover:text-white"
+          >
+            <span>Manage Warehouse</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* PONTE */}
+        <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-5">
+          <div>
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Ponte · Vegetables
+                </h2>
+              </div>
+              <span className="text-[11px] font-medium text-slate-400">
+                {metrics.ponteCount} sales
+              </span>
+            </div>
+            <p className="mt-4 text-xl font-semibold tracking-tight tabular-nums text-slate-950">
+              {formatPeso(metrics.ponteTodayRev)}
+            </p>
+            <div className="mt-4 space-y-2 border-t border-slate-100 pt-3 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Est. Profit</span>
+                <span className="font-medium tabular-nums text-emerald-700">
+                  {formatPeso(metrics.ponteTodayProfit)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Active Produce</span>
+                <span className="font-medium tabular-nums text-slate-800">
+                  {metrics.ponteItemsInStock} varieties stocked
+                </span>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('ponte')}
+            className="mt-5 flex min-h-9 w-full items-center justify-between rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-900 hover:bg-slate-900 hover:text-white"
+          >
+            <span>Open Ponte POS</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Bottom Two-Column: Watchlist & Recent Sales */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div className="rounded-xl border border-slate-200/80 bg-white p-5 lg:col-span-5">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Low-Stock Watchlist
+            </h3>
+            <span className="text-xs tabular-nums text-slate-400">
+              {metrics.lowStockAlerts.length} item(s)
+            </span>
+          </div>
+          <div className="mt-4 divide-y divide-slate-100">
+            {metrics.lowStockAlerts.length === 0 ? (
+              <p className="py-8 text-center text-xs text-slate-400">
+                All branches are well-stocked above reorder levels.
+              </p>
+            ) : (
+              metrics.lowStockAlerts.map((alert, i) => (
+                <div
+                  key={`${alert.branch}-${alert.productName}-${i}`}
+                  className="flex items-center justify-between gap-3 py-3 text-xs first:pt-1 last:pb-1"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        alert.branch === 'bodega'
+                          ? 'bg-blue-600'
+                          : alert.branch === 'panay'
+                            ? 'bg-amber-500'
+                            : 'bg-emerald-600'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-slate-900">
+                        {alert.productName}
+                      </p>
+                      <p className="text-[11px] capitalize text-slate-400">
+                        {alert.branch}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="shrink-0 font-semibold tabular-nums text-rose-600">
+                    {alert.currentLabel}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200/80 bg-white p-5 lg:col-span-7">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Recent Sales
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('sales')}
+              className="text-xs font-medium text-slate-500 transition hover:text-slate-900"
+            >
+              View all →
+            </button>
+          </div>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
+                  <th className="pb-2.5 pr-3">Receipt</th>
+                  <th className="pb-2.5 pr-3">Branch</th>
+                  <th className="pb-2.5 pr-3">Customer</th>
+                  <th className="pb-2.5 pr-3 text-right">Total</th>
+                  <th className="pb-2.5 text-right">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {snapshot.sales.slice(0, 7).map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50/70">
+                    <td className="py-3 pr-3">
+                      <button
+                        type="button"
+                        onClick={() => onViewReceipt(s)}
+                        className="font-mono text-xs font-medium text-slate-900 hover:underline"
+                      >
+                        {s.receipt_no}
+                      </button>
+                      <div className="text-[11px] text-slate-400">
+                        {formatDateTime(s.created_at)}
+                      </div>
+                    </td>
+                    <td className="py-3 pr-3">
+                      <span className="inline-flex items-center gap-1.5 capitalize text-slate-600">
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            s.branch_code === 'panay'
+                              ? 'bg-amber-500'
+                              : 'bg-emerald-600'
+                          }`}
+                        />
+                        {s.branch_code}
+                      </span>
+                    </td>
+                    <td className="py-3 pr-3 text-slate-600">
+                      {s.customer_name || 'Walk-in'}
+                    </td>
+                    <td className="py-3 pr-3 text-right font-semibold tabular-nums text-slate-900">
+                      {formatPeso(s.total)}
+                    </td>
+                    <td className="py-3 text-right">
+                      <span
+                        className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                          s.payment_status === 'paid'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-rose-50 text-rose-700'
+                        }`}
+                      >
+                        {s.payment_status === 'paid'
+                          ? s.payment_method
+                          : 'Utang'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --surface-canvas: #f7f8fa;
+  --surface-card: #ffffff;
+  --border-subtle: #e6e8ec;
+  --ink-primary: #111827;
+  --ink-muted: #64748b;
+}
+
+body {
+  font-family: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  background-color: var(--surface-canvas);
+  color: var(--ink-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Subtle refined scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d5dae2;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* 58mm / 80mm Thermal Receipt & Z-Reading Print Isolation */
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .printable-receipt,
+  .printable-closing-slip {
+    max-height: none !important;
+    overflow: visible !important;
+    width: 76mm !important;
+    margin: 0 auto !important;
+    padding: 4mm 2mm !important;
+    font-size: 11px !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+}
