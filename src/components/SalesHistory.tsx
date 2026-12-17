@@ -187,7 +187,87 @@ export function SalesHistory({ onViewReceipt }: SalesHistoryProps) {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile Card List (Crisp Single-Line Receipts on Phones) */}
+        <div className="space-y-3 md:hidden">
+          {visibleSales.length === 0 ? (
+            <p className="py-8 text-center text-xs text-slate-400">
+              No matching sales records found.
+            </p>
+          ) : (
+            visibleSales.map((s) => (
+              <div
+                key={s.id}
+                className="rounded-xl border border-slate-200/80 p-3.5 text-xs"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate font-mono font-semibold text-slate-900">
+                      {s.receipt_no}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      {formatDateTime(s.created_at)} ·{' '}
+                      <span className="capitalize">{s.branch_code}</span>
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                      s.payment_status === 'paid'
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-rose-50 text-rose-700'
+                    }`}
+                  >
+                    {s.payment_status === 'paid' ? s.payment_method : 'Utang'}
+                  </span>
+                </div>
+
+                <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2.5">
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-slate-800">
+                      {s.customer_name || 'Walk-in'}
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      {s.items.length} item(s) · {s.cashier_name}
+                    </p>
+                  </div>
+                  <p className="shrink-0 text-sm font-semibold tabular-nums text-slate-950">
+                    {formatPeso(s.total)}
+                  </p>
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {s.payment_status === 'unpaid' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleSettle(s.id, 'cash')}
+                        className="min-h-9 flex-1 rounded-lg bg-slate-900 px-3 font-semibold text-white"
+                      >
+                        Pay Cash
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSettle(s.id, 'gcash')}
+                        className="min-h-9 flex-1 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700"
+                      >
+                        GCash
+                      </button>
+                    </>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => onViewReceipt(s)}
+                    className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    Receipt
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
@@ -210,7 +290,7 @@ export function SalesHistory({ onViewReceipt }: SalesHistoryProps) {
               ) : (
                 visibleSales.map((s) => (
                   <tr key={s.id} className="hover:bg-slate-50/70">
-                    <td className="py-3.5 pr-3">
+                    <td className="py-3.5 pr-3 whitespace-nowrap">
                       <div className="font-mono font-medium text-slate-900">
                         {s.receipt_no}
                       </div>

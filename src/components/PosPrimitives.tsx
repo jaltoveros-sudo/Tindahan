@@ -291,11 +291,11 @@ export function MobileCartBar({
   const dotColor = accent === 'amber' ? 'bg-amber-400' : 'bg-emerald-400';
 
   return (
-    <div className="no-print fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md xl:hidden">
+    <div className="no-print fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200/80 bg-white/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md lg:left-64 xl:hidden">
       <button
         type="button"
         onClick={onOpen}
-        className="flex min-h-12 w-full items-center justify-between rounded-xl bg-slate-900 px-4 py-3 text-white shadow-sm transition hover:bg-slate-800"
+        className="flex min-h-12 w-full items-center justify-between rounded-xl bg-slate-900 px-4 py-3 text-white shadow-sm transition hover:bg-slate-800 active:scale-[0.99]"
       >
         <span className="flex items-center gap-2.5 text-sm font-medium">
           <span className={`h-2 w-2 rounded-full ${dotColor}`} />
@@ -328,12 +328,21 @@ export function MobileCartSheet({
   onClose,
   children,
 }: MobileCartSheetProps) {
+  useEffect(() => {
+    if (!open) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [open]);
+
   if (!open) return null;
 
   return (
-    <div className="no-print fixed inset-0 z-50 flex flex-col justify-end bg-slate-900/35 backdrop-blur-xs xl:hidden">
+    <div className="no-print fixed inset-0 z-50 flex flex-col justify-end bg-slate-900/35 backdrop-blur-xs lg:pl-64 xl:hidden">
       <div className="flex-1" onClick={onClose} />
-      <div className="flex max-h-[88vh] flex-col overflow-hidden rounded-t-2xl border-t border-slate-200 bg-white shadow-2xl">
+      <div className="flex max-h-[88dvh] flex-col overflow-hidden rounded-t-2xl border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
           <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
           <button

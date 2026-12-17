@@ -106,12 +106,13 @@ const NAV_ITEMS: NavEntry[] = [
 ];
 
 function getInitials(name: string): string {
-  return name
+  const words = name
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() ?? '')
-    .join('');
+    .filter(Boolean);
+  if (words.length === 0) return 'ST';
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return `${words[0][0]}${words[1][0]}`.toUpperCase();
 }
 
 export function AppShell() {
@@ -143,9 +144,18 @@ export function AppShell() {
     }
   }, [user, activeTab]);
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [mobileMenuOpen]);
+
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F7F8FA]">
+      <div className="flex min-h-dvh items-center justify-center bg-[#F7F8FA]">
         <div className="flex items-center gap-2.5 text-slate-500">
           <div className="h-4 w-4 animate-spin rounded-full border-2 border-slate-900 border-t-transparent" />
           <p className="text-xs font-medium">Loading AgriPOS...</p>
@@ -175,6 +185,7 @@ export function AppShell() {
     (t) => t.status === 'in_transit'
   ).length;
   const roleMeta = ROLE_META[user.role];
+  const activeNavEntry = NAV_ITEMS.find((i) => i.id === activeTab);
 
   function handleSelectTab(tab: WorkspaceTab) {
     setActiveTab(tab);
@@ -285,7 +296,7 @@ export function AppShell() {
       </div>
 
       {/* Calm Minimal Footer */}
-      <div className="space-y-3 border-t border-slate-100 p-4 pb-12">
+      <div className="space-y-3 border-t border-slate-100 p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
         {mode === 'demo' ? (
           <div>
             <p className="mb-1.5 px-0.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -358,16 +369,18 @@ export function AppShell() {
   );
 
   return (
-    <div className="flex min-h-screen bg-[#F7F8FA] text-slate-900">
+    <div className="flex min-h-dvh bg-[#F7F8FA] text-slate-900">
       {/* Desktop Light Sidebar */}
-      <aside className="no-print hidden w-60 shrink-0 lg:block">
-        <div className="sticky top-0 h-screen overflow-y-auto">{sidebarContent}</div>
+      <aside className="no-print hidden w-64 shrink-0 lg:block">
+        <div className="sticky top-0 h-dvh overflow-y-auto">{sidebarContent}</div>
       </aside>
 
       {/* Mobile Drawer */}
       {mobileMenuOpen ? (
         <div className="no-print fixed inset-0 z-50 flex lg:hidden">
-          <div className="w-64 max-w-[85vw]">{sidebarContent}</div>
+          <div className="h-dvh w-68 max-w-[85vw] overflow-y-auto">
+            {sidebarContent}
+          </div>
           <div
             className="flex-1 bg-slate-900/30 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
@@ -378,28 +391,33 @@ export function AppShell() {
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Mobile Header */}
-        <header className="no-print sticky top-0 z-30 flex items-center justify-between border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
+        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
-            className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
             aria-label="Open navigation"
           >
             <Menu className="h-4 w-4" />
           </button>
-          <div className="flex items-center gap-2">
-            <span className={`h-2 w-2 rounded-full ${roleMeta.accentClass}`} />
-            <span className="text-sm font-semibold tracking-tight text-slate-900">
-              AgriPOS
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                activeNavEntry?.dotClass ?? roleMeta.accentClass
+              }`}
+            />
+            <span className="truncate text-sm font-semibold tracking-tight text-slate-900">
+              {activeNavEntry?.label ?? 'AgriPOS'}
             </span>
           </div>
           <button
             type="button"
-            onClick={() => signOut()}
-            className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-500"
-            aria-label="Sign out"
+            onClick={() => refresh()}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+            aria-label="Sync data"
+            title="Sync data"
           >
-            <LogOut className="h-4 w-4" />
+            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
           </button>
         </header>
 
@@ -497,7 +515,7 @@ function ToastStack({
 }) {
   if (toasts.length === 0) return null;
   return (
-    <div className="no-print fixed top-4 right-4 z-50 flex max-w-sm flex-col gap-2">
+    <div className="no-print fixed top-16 right-3 z-50 flex max-w-[calc(100vw-1.5rem)] flex-col gap-2 sm:max-w-sm lg:top-auto lg:right-5 lg:bottom-5">
       {toasts.map((t) => (
         <div
           key={t.id}

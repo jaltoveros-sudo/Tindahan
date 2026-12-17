@@ -26,6 +26,7 @@ import {
   formatPeso,
   formatQty,
   formatUnitLabel,
+  getSmartCashPresets,
   round2,
   round3,
 } from '@/lib/format';
@@ -44,6 +45,8 @@ interface PanayFeedsPosProps {
 
 type PanaySubTab = 'pos' | 'repack' | 'transfers';
 
+const PANAY_CART_KEY = 'agripos_cart_panay_v1';
+
 export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
   const {
     snapshot,
@@ -57,6 +60,8 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartHydrated, setCartHydrated] = useState(false);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
 
   const [numpadTarget, setNumpadTarget] = useState<
@@ -80,6 +85,27 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
   const [repackNotes, setRepackNotes] = useState('');
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Hydrate persisted Panay cart so switching tabs never loses an active customer order
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(PANAY_CART_KEY);
+      if (saved) setCart(JSON.parse(saved) as CartItem[]);
+    } catch {
+      // ignore
+    } finally {
+      setCartHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cartHydrated) return;
+    try {
+      window.sessionStorage.setItem(PANAY_CART_KEY, JSON.stringify(cart));
+    } catch {
+      // ignore
+    }
+  }, [cart, cartHydrated]);
 
   const feedProducts = useMemo(
     () => snapshot.products.filter((p) => p.product_line === 'feeds' && p.is_active),
@@ -117,6 +143,17 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
     () => new Map(snapshot.products.map((p) => [p.id, p])),
     [snapshot.products]
   );
+
+  // Per-product in-cart summary for live card feedback (especially helpful on mobile/tablet)
+  const inCartSummaryByProduct = useMemo(() => {
+    const map = new Map<number, string[]>();
+    for (const item of cart) {
+      const list = map.get(item.product_id) ?? [];
+      list.push(`${formatQty(item.qty)} ${formatUnitLabel(item.sale_unit, item.qty)}`);
+      map.set(item.product_id, list);
+    }
+    return map;
+  }, [cart]);
 
   const quickPickFeeds = useMemo(() => {
     const counts = new Map<number, number>();
@@ -195,16 +232,50 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         },
       ];
     });
+    setQtyDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
   }
 
   function updateCartQty(key: string, nextQty: number) {
     if (nextQty <= 0) {
       setCart((prev) => prev.filter((c) => c.key !== key));
+      setQtyDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
       return;
     }
     setCart((prev) =>
       prev.map((c) => (c.key === key ? { ...c, qty: round2(nextQty) } : c))
     );
+    setQtyDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+  }
+
+  function commitQtyDraft(item: CartItem) {
+    const raw = qtyDrafts[item.key];
+    if (raw === undefined) return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const normalized = item.sale_unit === 'kg' ? round2(parsed) : Math.max(1, Math.round(parsed));
+      updateCartQty(item.key, normalized);
+    } else {
+      // Revert to last valid qty rather than deleting the item mid-edit
+      setQtyDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[item.key];
+        return copy;
+      });
+    }
   }
 
   const cartStockAnalysis = useMemo(() => {
@@ -280,16 +351,32 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
     () => round2(cart.reduce((sum, c) => sum + c.qty * c.unit_price, 0)),
     [cart]
   );
-  const parsedDiscount = Math.max(0, Number(discount) || 0);
-  const total = Math.max(0, round2(subtotal - parsedDiscount));
+  const rawDiscount = Math.max(0, Number(discount) || 0);
+  const effectiveDiscount = Math.min(subtotal, round2(rawDiscount));
+  const discountExceeded = rawDiscount > subtotal && subtotal > 0;
+  const total = Math.max(0, round2(subtotal - effectiveDiscount));
+
   const parsedTendered =
     paymentMethod === 'credit'
       ? 0
       : paymentMethod === 'gcash'
         ? total
         : Number(tendered) || 0;
+  const cashShortBy =
+    paymentMethod === 'cash' && total > 0 && parsedTendered < total
+      ? round2(total - parsedTendered)
+      : 0;
   const changeAmount =
     paymentMethod === 'cash' ? Math.max(0, round2(parsedTendered - total)) : 0;
+
+  const smartCashPresets = useMemo(() => getSmartCashPresets(total), [total]);
+
+  const canSubmit =
+    cart.length > 0 &&
+    !submitting &&
+    cartStockAnalysis.shortages.length === 0 &&
+    (paymentMethod !== 'cash' || parsedTendered >= total) &&
+    (paymentMethod !== 'credit' || customerName.trim().length > 0);
 
   async function executeCheckout() {
     if (cart.length === 0 || submitting) return;
@@ -302,7 +389,10 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
       return;
     }
     if (paymentMethod === 'cash' && parsedTendered < total) {
-      pushToast('error', 'Cash tendered must cover the total amount.');
+      pushToast(
+        'error',
+        `Cash received is short by ${formatPeso(total - parsedTendered)}.`
+      );
       return;
     }
 
@@ -312,7 +402,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         branch_code: 'panay',
         payment_method: paymentMethod,
         customer_name: customerName,
-        discount: parsedDiscount,
+        discount: effectiveDiscount,
         amount_tendered:
           paymentMethod === 'cash'
             ? parsedTendered
@@ -327,6 +417,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         })),
       });
       setCart([]);
+      setQtyDrafts({});
       setCustomerName('');
       setDiscount('0');
       setTendered('');
@@ -340,14 +431,15 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
     }
   }
 
-  function handleCheckout(e: React.FormEvent) {
-    e.preventDefault();
-    void executeCheckout();
-  }
+  const checkoutRef = useRef(executeCheckout);
+  checkoutRef.current = executeCheckout;
+
+  const modalOpen = numpadTarget !== null || confirmTransfer !== null;
 
   useEffect(() => {
     if (subTab !== 'pos') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (modalOpen) return;
       if (
         e.key === '/' &&
         document.activeElement?.tagName !== 'INPUT' &&
@@ -355,14 +447,19 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
       ) {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && cart.length > 0) {
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canSubmit) {
         e.preventDefault();
-        void executeCheckout();
+        void checkoutRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [subTab, modalOpen, canSubmit]);
+
+  function handleCheckout(e: React.FormEvent) {
+    e.preventDefault();
+    void executeCheckout();
+  }
 
   async function handleManualRepack(e: React.FormEvent) {
     e.preventDefault();
@@ -409,7 +506,10 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         {cart.length > 0 ? (
           <button
             type="button"
-            onClick={() => setCart([])}
+            onClick={() => {
+              setCart([]);
+              setQtyDrafts({});
+            }}
             className="text-xs font-medium text-slate-400 transition hover:text-rose-600"
           >
             Clear
@@ -420,7 +520,10 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         <div className="flex justify-end border-b border-slate-100 px-5 py-2 xl:hidden">
           <button
             type="button"
-            onClick={() => setCart([])}
+            onClick={() => {
+              setCart([]);
+              setQtyDrafts({});
+            }}
             className="text-xs font-medium text-rose-600"
           >
             Clear Cart
@@ -428,6 +531,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         </div>
       ) : null}
 
+      {/* 2-Line Commercial POS Ticket Rows — Never Squishes Product Names */}
       <div className="max-h-72 divide-y divide-slate-100 overflow-y-auto px-5">
         {cart.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-400">
@@ -435,68 +539,80 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           </div>
         ) : (
           cart.map((item) => (
-            <div
-              key={item.key}
-              className="flex items-center justify-between gap-2 py-3.5"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-slate-900">
+            <div key={item.key} className="space-y-2 py-3.5">
+              {/* Row 1: Full Product Name + Line Total + Remove */}
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[13px] font-semibold leading-snug text-slate-900">
                   {item.product_name}
                 </p>
-                <p className="mt-0.5 text-[11px] tabular-nums text-slate-400">
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="text-xs font-semibold tabular-nums text-slate-950">
+                    {formatPeso(item.qty * item.unit_price)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateCartQty(item.key, 0)}
+                    className="rounded p-1 text-slate-300 hover:bg-rose-50 hover:text-rose-600"
+                    aria-label={`Remove ${item.product_name}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Row 2: Unit Rate + Tactile Stepper */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] tabular-nums text-slate-400">
                   {formatUnitLabel(item.sale_unit, 1)} · {formatPeso(item.unit_price)}
-                </p>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateCartQty(
-                      item.key,
-                      item.qty - (item.sale_unit === 'kg' ? 0.5 : 1)
-                    )
-                  }
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-                  aria-label="Decrease quantity"
-                >
-                  <Minus className="h-3 w-3" />
-                </button>
-                <input
-                  type="number"
-                  step={item.sale_unit === 'kg' ? 'any' : '1'}
-                  min={item.sale_unit === 'kg' ? '0.05' : '1'}
-                  value={item.qty}
-                  onChange={(e) =>
-                    updateCartQty(item.key, Number(e.target.value))
-                  }
-                  className="h-9 w-12 rounded-lg border border-slate-200 text-center text-xs font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateCartQty(
-                      item.key,
-                      item.qty + (item.sale_unit === 'kg' ? 0.5 : 1)
-                    )
-                  }
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-                  aria-label="Increase quantity"
-                >
-                  <Plus className="h-3 w-3" />
-                </button>
-              </div>
-              <div className="w-20 text-right">
-                <p className="text-xs font-semibold tabular-nums text-slate-900">
-                  {formatPeso(item.qty * item.unit_price)}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => updateCartQty(item.key, 0)}
-                  className="mt-1 inline-flex p-0.5 text-slate-300 hover:text-rose-600"
-                  aria-label="Remove item"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCartQty(
+                        item.key,
+                        round2(item.qty - (item.sale_unit === 'kg' ? 0.5 : 1))
+                      )
+                    }
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 active:scale-95"
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="text"
+                    inputMode={item.sale_unit === 'kg' ? 'decimal' : 'numeric'}
+                    value={qtyDrafts[item.key] ?? String(item.qty)}
+                    onChange={(e) =>
+                      setQtyDrafts((prev) => ({
+                        ...prev,
+                        [item.key]: e.target.value,
+                      }))
+                    }
+                    onBlur={() => commitQtyDraft(item)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitQtyDraft(item);
+                      }
+                    }}
+                    aria-label={`Quantity for ${item.product_name}`}
+                    className="h-9 w-14 rounded-lg border border-slate-200 text-center text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCartQty(
+                        item.key,
+                        round2(item.qty + (item.sale_unit === 'kg' ? 0.5 : 1))
+                      )
+                    }
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 active:scale-95"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           ))
@@ -545,19 +661,25 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
             <input
               type="number"
               min="0"
+              max={subtotal}
               step="any"
               value={discount}
               onChange={(e) => setDiscount(e.target.value)}
-              className="h-8 w-24 rounded-lg border border-slate-200 bg-white px-2 text-right text-xs font-medium tabular-nums text-slate-900 outline-none focus:border-slate-900"
+              className="h-9 w-24 rounded-lg border border-slate-200 bg-white px-2 text-right text-base font-medium tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:h-8 sm:text-xs"
             />
           </div>
+          {discountExceeded ? (
+            <p className="text-right text-[10px] font-medium text-amber-700">
+              Discount capped at subtotal ({formatPeso(subtotal)}).
+            </p>
+          ) : null}
           <div className="flex justify-between border-t border-slate-200/70 pt-2.5 text-base font-semibold tabular-nums text-slate-950">
             <span>Total</span>
             <span>{formatPeso(total)}</span>
           </div>
         </div>
 
-        {/* Clean Segmented Payment Selector */}
+        {/* Segmented Payment Selector */}
         <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-200/60 p-1">
           {(
             [
@@ -593,7 +715,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
               : 'Customer name (optional)'
           }
           required={paymentMethod === 'credit'}
-          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
         />
 
         {paymentMethod === 'cash' ? (
@@ -609,35 +731,42 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                   step="any"
                   value={tendered}
                   onChange={(e) => setTendered(e.target.value)}
-                  placeholder={total.toFixed(2)}
-                  className="h-10 w-28 rounded-lg border border-slate-200 bg-white px-3 text-right text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                  placeholder="Enter cash..."
+                  className="h-10 w-32 rounded-lg border border-slate-200 bg-white px-3 text-right text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => setNumpadTarget({ kind: 'cash' })}
-                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-900"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-900"
                   aria-label="Open cash keypad"
                 >
                   <Calculator className="h-4 w-4" />
                 </button>
               </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {[total, 500, 1000, 2000, 5000].map((amt, idx) => (
+            <div className="grid grid-cols-4 gap-1.5">
+              {smartCashPresets.map((preset) => (
                 <button
-                  key={idx}
+                  key={preset.label}
                   type="button"
-                  onClick={() => setTendered(String(amt))}
-                  className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium tabular-nums text-slate-600 hover:border-slate-300 hover:text-slate-950"
+                  onClick={() => setTendered(String(preset.value))}
+                  className="min-h-9 rounded-lg border border-slate-200 bg-white px-1.5 text-[11px] font-medium tabular-nums text-slate-700 hover:border-slate-400 hover:text-slate-950"
                 >
-                  {idx === 0 ? 'Exact' : `₱${amt.toLocaleString()}`}
+                  {preset.label}
                 </button>
               ))}
             </div>
-            <div className="flex justify-between rounded-lg border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-xs font-semibold tabular-nums text-emerald-800">
-              <span>Change</span>
-              <span>{formatPeso(changeAmount)}</span>
-            </div>
+            {cashShortBy > 0 ? (
+              <div className="flex justify-between rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs font-medium tabular-nums text-amber-800">
+                <span>Still needed</span>
+                <span>{formatPeso(cashShortBy)}</span>
+              </div>
+            ) : (
+              <div className="flex justify-between rounded-lg border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-xs font-semibold tabular-nums text-emerald-800">
+                <span>Change</span>
+                <span>{formatPeso(changeAmount)}</span>
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -646,16 +775,12 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           value={saleNotes}
           onChange={(e) => setSaleNotes(e.target.value)}
           placeholder="Note or GCash ref # (optional)"
-          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-9 sm:text-xs"
         />
 
         <button
           type="submit"
-          disabled={
-            cart.length === 0 ||
-            submitting ||
-            cartStockAnalysis.shortages.length > 0
-          }
+          disabled={!canSubmit}
           className="min-h-11 w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold tabular-nums text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-35"
         >
           {submitting
@@ -673,10 +798,10 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
   );
 
   return (
-    <div className="space-y-6 pb-20 xl:pb-0">
-      {/* Clean Editorial Page Header */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div>
+    <div className="space-y-6 pb-24 xl:pb-0">
+      {/* Editorial Header */}
+      <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-amber-500" />
             <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
@@ -688,12 +813,12 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           </p>
         </div>
 
-        {/* Clean Segmented Sub-Nav */}
-        <div className="inline-flex self-start rounded-lg bg-slate-200/70 p-0.5 text-xs">
+        {/* Non-wrapping Segmented Sub-Nav */}
+        <div className="inline-flex max-w-full shrink-0 self-start overflow-x-auto rounded-lg bg-slate-200/70 p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setSubTab('pos')}
-            className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+            className={`min-h-9 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
               subTab === 'pos'
                 ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -704,7 +829,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           <button
             type="button"
             onClick={() => setSubTab('repack')}
-            className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+            className={`min-h-9 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
               subTab === 'repack'
                 ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -715,7 +840,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           <button
             type="button"
             onClick={() => setSubTab('transfers')}
-            className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3.5 font-medium transition ${
+            className={`inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
               subTab === 'transfers'
                 ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -731,7 +856,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         </div>
       </div>
 
-      {/* Quiet Pending Delivery Notice */}
+      {/* Pending Delivery Notice */}
       {pendingTransfers.length > 0 && subTab !== 'transfers' ? (
         <div className="flex flex-col items-start justify-between gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3 sm:flex-row sm:items-center">
           <div className="flex items-center gap-2.5 text-xs text-slate-700">
@@ -746,7 +871,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           <button
             type="button"
             onClick={() => setSubTab('transfers')}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
+            className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50"
           >
             Review Shipment
           </button>
@@ -757,7 +882,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
       {subTab === 'pos' ? (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
           <div className="space-y-4 xl:col-span-8">
-            {/* Minimal Quick-Tap Strip */}
+            {/* Popular Quick-Tap Chips */}
             {quickPickFeeds.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[11px] font-medium text-slate-400">
@@ -786,17 +911,17 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
               </div>
             ) : null}
 
-            {/* Search & Categories */}
-            <div className="flex flex-col gap-2.5 sm:flex-row">
-              <div className="relative flex-1">
+            {/* Dedicated Search Row + Clean Category Row (Never Squishes Search!) */}
+            <div className="space-y-2.5">
+              <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   ref={searchInputRef}
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search feeds... (/)"
-                  className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-sm text-slate-900 outline-none focus:border-slate-400"
+                  placeholder="Search feeds by name, brand, or SKU... (/)"
+                  className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-base text-slate-900 outline-none focus:border-slate-400 sm:text-sm"
                 />
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -805,7 +930,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                     key={cat}
                     type="button"
                     onClick={() => setCategory(cat)}
-                    className={`min-h-10 rounded-xl px-3.5 text-xs font-medium transition ${
+                    className={`min-h-9 whitespace-nowrap rounded-lg px-3 text-xs font-medium transition ${
                       category === cat
                         ? 'bg-slate-900 font-semibold text-white'
                         : 'border border-slate-200/80 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
@@ -817,7 +942,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
               </div>
             </div>
 
-            {/* Decluttered Minimalist Feed Cards */}
+            {/* Feed Cards */}
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
               {filteredFeeds.map((prod) => {
                 const bal = panayBalanceMap.get(prod.id) ?? {
@@ -828,17 +953,21 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                 const kgPerSack = prod.kg_per_sack ?? 50;
                 const totalKgAvail = round2(bal.whole_sacks * kgPerSack + bal.loose_kg);
                 const isLow = bal.whole_sacks <= prod.low_stock_threshold;
+                const inCartTags = inCartSummaryByProduct.get(prod.id);
 
                 return (
                   <div
                     key={prod.id}
-                    className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-4 transition hover:border-slate-300"
+                    className={`flex flex-col justify-between rounded-xl border bg-white p-4 transition ${
+                      inCartTags
+                        ? 'border-slate-900/30 ring-1 ring-slate-900/10'
+                        : 'border-slate-200/80 hover:border-slate-300'
+                    }`}
                   >
-                    {/* Top Clean Info Block — Zero Nested Boxes */}
                     <div>
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <h3 className="truncate text-sm font-semibold text-slate-950">
+                          <h3 className="text-sm font-semibold leading-snug text-slate-950">
                             {prod.name}
                           </h3>
                           <p className="mt-0.5 text-xs tabular-nums text-slate-400">
@@ -862,9 +991,14 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                           </p>
                         </div>
                       </div>
+
+                      {inCartTags ? (
+                        <div className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold tabular-nums text-white">
+                          In cart: {inCartTags.join(' · ')}
+                        </div>
+                      ) : null}
                     </div>
 
-                    {/* Unified Hairline Action Controls */}
                     <div className="mt-4 space-y-2 border-t border-slate-100 pt-3.5">
                       <div className="grid grid-cols-2 gap-2">
                         <button
@@ -925,7 +1059,6 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
             </div>
           </div>
 
-          {/* Desktop Clean Sticky Cart */}
           <div className="hidden h-fit overflow-hidden rounded-xl border border-slate-200/80 bg-white xl:sticky xl:top-6 xl:col-span-4 xl:block">
             {cartPanelBody}
           </div>
@@ -958,7 +1091,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                   setRepackProductId(e.target.value ? Number(e.target.value) : '')
                 }
                 required
-                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
+                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
               >
                 <option value="">Select feed in Panay...</option>
                 {feedProducts.map((p) => {
@@ -984,7 +1117,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                 value={repackSacks}
                 onChange={(e) => setRepackSacks(e.target.value)}
                 required
-                className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
               />
             </div>
 
@@ -1024,7 +1157,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                 value={repackNotes}
                 onChange={(e) => setRepackNotes(e.target.value)}
                 placeholder="e.g. Pre-packed 50 × 1kg bags"
-                className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
+                className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
               />
             </div>
 
@@ -1090,7 +1223,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
         </div>
       ) : null}
 
-      {/* SUB-TAB 3: INCOMING BODEGA TRANSFERS */}
+      {/* SUB-TAB 3: INCOMING BODEGA TRANSFERS (Mobile Cards + Desktop Table) */}
       {subTab === 'transfers' ? (
         <div className="rounded-xl border border-slate-200/80 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">
@@ -1099,7 +1232,62 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           <p className="mt-0.5 text-xs text-slate-500">
             Confirm physical arrival to credit sealed sacks into Panay counter stock.
           </p>
-          <div className="mt-4 overflow-x-auto">
+
+          {/* Mobile Card List */}
+          <div className="mt-4 space-y-3 md:hidden">
+            {recentTransfers.map((trf) => {
+              const prod = productMap.get(trf.product_id);
+              return (
+                <div
+                  key={trf.id}
+                  className="rounded-xl border border-slate-200/80 p-3.5 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-slate-900">
+                        {prod?.name ?? `#${trf.product_id}`}
+                      </p>
+                      <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+                        {trf.transfer_no}
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                        trf.status === 'in_transit'
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-emerald-50 text-emerald-700'
+                      }`}
+                    >
+                      {trf.status === 'in_transit' ? 'In Transit' : 'Received'}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex items-center justify-between text-slate-600">
+                    <span className="font-semibold tabular-nums text-slate-950">
+                      {formatQty(trf.sacks_qty)} sacks
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      {formatDateTime(trf.created_at)}
+                    </span>
+                  </div>
+                  {trf.notes ? (
+                    <p className="mt-1.5 text-[11px] text-slate-500">{trf.notes}</p>
+                  ) : null}
+                  {trf.status === 'in_transit' ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmTransfer(trf)}
+                      className="mt-3 min-h-10 w-full rounded-lg bg-slate-900 text-xs font-semibold text-white hover:bg-slate-800"
+                    >
+                      Confirm Received
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop Table */}
+          <div className="mt-4 hidden overflow-x-auto md:block">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
@@ -1116,7 +1304,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                   const prod = productMap.get(trf.product_id);
                   return (
                     <tr key={trf.id}>
-                      <td className="py-3.5 pr-3 font-mono text-slate-700">
+                      <td className="py-3.5 pr-3 whitespace-nowrap font-mono text-slate-700">
                         {trf.transfer_no}
                         <div className="font-sans text-[11px] text-slate-400">
                           {formatDateTime(trf.created_at)}
@@ -1130,13 +1318,13 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                           </div>
                         ) : null}
                       </td>
-                      <td className="py-3.5 pr-3 font-semibold tabular-nums text-slate-900">
+                      <td className="py-3.5 pr-3 whitespace-nowrap font-semibold tabular-nums text-slate-900">
                         {formatQty(trf.sacks_qty)} sacks
                       </td>
                       <td className="py-3.5 pr-3 text-slate-500">
                         {trf.created_by_name}
                       </td>
-                      <td className="py-3.5 pr-3">
+                      <td className="py-3.5 pr-3 whitespace-nowrap">
                         <span
                           className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
                             trf.status === 'in_transit'
@@ -1147,7 +1335,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                           {trf.status === 'in_transit' ? 'In Transit' : 'Received'}
                         </span>
                       </td>
-                      <td className="py-3.5 text-right">
+                      <td className="py-3.5 text-right whitespace-nowrap">
                         {trf.status === 'in_transit' ? (
                           <button
                             type="button"
@@ -1212,12 +1400,7 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                 { label: '5 kg', value: 5 },
                 { label: '10 kg', value: 10 },
               ]
-            : [
-                { label: 'Exact', value: total },
-                { label: '₱500', value: 500 },
-                { label: '₱1,000', value: 1000 },
-                { label: '₱2,000', value: 2000 },
-              ]
+            : smartCashPresets
         }
         confirmLabel={numpadTarget?.kind === 'kilo' ? 'Add to Cart' : 'Set Cash'}
         onConfirm={(val) => {

@@ -19,8 +19,8 @@ export function ReceiptModal({ sale, onClose }: ReceiptModalProps) {
       : 'PONTE — VEGETABLES MARKET';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
-      <div className="relative w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs print:static print:inset-auto print:block print:bg-white print:p-0 print:backdrop-blur-none">
+      <div className="relative w-full max-w-md overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xl print:max-w-none print:overflow-visible print:rounded-none print:border-0 print:shadow-none">
         <div className="no-print flex items-center justify-between border-b border-slate-100 px-5 py-3.5">
           <div className="flex items-center gap-2">
             {sale.payment_status === 'paid' ? (

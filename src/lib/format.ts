@@ -69,6 +69,40 @@ export function round3(n: number): number {
   return Math.round((n + Number.EPSILON) * 1000) / 1000;
 }
 
+/**
+ * Generates realistic Philippine Peso quick-tender bills strictly >= total
+ * so cashiers never see useless preset buttons smaller than the amount due.
+ */
+export function getSmartCashPresets(total: number): Array<{ label: string; value: number }> {
+  const cleanTotal = round2(Math.max(0, total));
+  if (cleanTotal <= 0) {
+    return [
+      { label: '₱100', value: 100 },
+      { label: '₱500', value: 500 },
+      { label: '₱1,000', value: 1000 },
+    ];
+  }
+
+  const candidates = new Set<number>();
+  const steps = [50, 100, 200, 500, 1000];
+  for (const step of steps) {
+    const next = Math.ceil(cleanTotal / step) * step;
+    if (next > cleanTotal) candidates.add(next);
+  }
+  for (const bill of [100, 200, 500, 1000, 2000, 5000, 10000]) {
+    if (bill > cleanTotal) candidates.add(bill);
+  }
+
+  const sorted = Array.from(candidates)
+    .sort((a, b) => a - b)
+    .slice(0, 3);
+
+  return [
+    { label: 'Exact', value: cleanTotal },
+    ...sorted.map((v) => ({ label: `₱${v.toLocaleString('en-PH')}`, value: v })),
+  ];
+}
+
 export function exportRowsToCsv(filename: string, rows: Record<string, unknown>[]) {
   if (rows.length === 0) return;
   const headers = Object.keys(rows[0]);

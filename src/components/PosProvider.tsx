@@ -355,7 +355,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     };
   }, [mode, pushToast]);
 
-  // Realtime subscription when signed in on Supabase mode
+  // Realtime subscription when signed in on Supabase mode (debounced to avoid burst refetches)
   useEffect(() => {
     if (mode !== 'supabase' || !user) {
       setRealtimeConnected(false);
@@ -363,41 +363,42 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     }
 
     const supabase = createClient();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        void refreshSupabase();
+      }, 350);
+    };
+
     const channel = supabase
       .channel('agripos-live-sync')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'inventory_balances' },
-        () => {
-          refreshSupabase();
-        }
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'stock_transfers' },
-        () => {
-          refreshSupabase();
-        }
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'sales' },
-        () => {
-          refreshSupabase();
-        }
+        scheduleRefresh
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'products' },
-        () => {
-          refreshSupabase();
-        }
+        scheduleRefresh
       )
       .subscribe((status: string) => {
         setRealtimeConnected(status === 'SUBSCRIBED');
       });
 
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };

@@ -150,8 +150,8 @@ export function BodegaWarehouse() {
   return (
     <div className="space-y-6">
       {/* Clean Editorial Header */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div>
+      <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-blue-600" />
             <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
@@ -163,7 +163,7 @@ export function BodegaWarehouse() {
           </p>
         </div>
 
-        <div className="inline-flex self-start rounded-lg bg-slate-200/70 p-0.5 text-xs">
+        <div className="inline-flex max-w-full shrink-0 self-start overflow-x-auto rounded-lg bg-slate-200/70 p-0.5 text-xs">
           {(
             [
               ['stock', 'Inventory'],
@@ -175,7 +175,7 @@ export function BodegaWarehouse() {
               key={id}
               type="button"
               onClick={() => setSubTab(id)}
-              className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+              className={`min-h-9 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
                 subTab === id
                   ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -188,34 +188,34 @@ export function BodegaWarehouse() {
       </div>
 
       {/* Unified 4-Metric Hairline Strip */}
-      <div className="grid grid-cols-2 divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-white lg:grid-cols-4 lg:divide-x lg:divide-y-0">
-        <div className="p-5">
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200/80 bg-slate-100 lg:grid-cols-4">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Sealed Stock</p>
-          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+          <p className="mt-1.5 text-lg font-semibold tracking-[-0.02em] tabular-nums text-slate-950 sm:text-xl lg:text-2xl">
             {formatQty(kpis.totalSacks)}{' '}
-            <span className="text-sm font-normal text-slate-400">sacks</span>
+            <span className="text-xs font-normal text-slate-400 sm:text-sm">sacks</span>
           </p>
           <p className="mt-0.5 text-xs tabular-nums text-slate-400">
             {formatQty(kpis.totalKg)} kg total
           </p>
         </div>
-        <div className="p-5">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Cost Valuation</p>
-          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-slate-950">
+          <p className="mt-1.5 truncate text-lg font-semibold tracking-[-0.02em] tabular-nums text-slate-950 sm:text-xl lg:text-2xl">
             {formatPeso(kpis.stockValue)}
           </p>
           <p className="mt-0.5 text-xs text-slate-400">Supplier cost basis</p>
         </div>
-        <div className="p-5">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">In Transit</p>
-          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-amber-600">
+          <p className="mt-1.5 text-lg font-semibold tracking-[-0.02em] tabular-nums text-amber-600 sm:text-xl lg:text-2xl">
             {kpis.inTransit}
           </p>
           <p className="mt-0.5 text-xs text-slate-400">Awaiting Panay receipt</p>
         </div>
-        <div className="p-5">
+        <div className="bg-white p-4 sm:p-5">
           <p className="text-xs font-medium text-slate-500">Low Stock</p>
-          <p className="mt-1.5 text-2xl font-semibold tracking-[-0.02em] tabular-nums text-rose-600">
+          <p className="mt-1.5 text-lg font-semibold tracking-[-0.02em] tabular-nums text-rose-600 sm:text-xl lg:text-2xl">
             {kpis.lowCount}
           </p>
           <p className="mt-0.5 text-xs text-slate-400">Needs reorder</p>
@@ -241,7 +241,83 @@ export function BodegaWarehouse() {
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Card List (Zero Horizontal Table Clipping on Phones) */}
+          <div className="space-y-3 md:hidden">
+            {filteredFeeds.map((p) => {
+              const bodegaSacks = balanceByBranch.bodega.get(p.id) ?? 0;
+              const panay = balanceByBranch.panay.get(p.id) ?? {
+                whole_sacks: 0,
+                loose_kg: 0,
+              };
+              const bodegaLow = bodegaSacks <= p.low_stock_threshold;
+              const panayLow =
+                panay.whole_sacks <=
+                Math.max(3, Math.floor(p.low_stock_threshold / 2));
+
+              return (
+                <div
+                  key={p.id}
+                  className="rounded-xl border border-slate-200/80 p-3.5 text-xs"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-slate-950">{p.name}</p>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        {p.brand || p.category} · {p.kg_per_sack} kg/sack
+                      </p>
+                    </div>
+                    <span className="shrink-0 font-medium tabular-nums text-slate-600">
+                      {formatPeso(bodegaSacks * (p.cost_per_sack ?? 0))}
+                    </span>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-100 pt-2.5 tabular-nums">
+                    <div>
+                      <span className="text-[11px] text-slate-400">Bodega</span>
+                      <p
+                        className={`font-semibold ${
+                          bodegaLow ? 'text-rose-600' : 'text-slate-950'
+                        }`}
+                      >
+                        {formatQty(bodegaSacks)} sacks
+                        {bodegaLow ? ' · Reorder' : ''}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[11px] text-slate-400">Panay Store</span>
+                      <p
+                        className={`font-medium ${
+                          panayLow ? 'text-amber-700' : 'text-slate-800'
+                        }`}
+                      >
+                        {formatQty(panay.whole_sacks)} sacks · {formatQty(panay.loose_kg)} kg
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStockInProduct(p)}
+                      className="min-h-10 rounded-lg border border-slate-200 bg-white font-medium text-slate-700"
+                    >
+                      + Stock In
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bodegaSacks <= 0}
+                      onClick={() => setTransferProduct(p)}
+                      className="min-h-10 rounded-lg bg-slate-900 font-semibold text-white disabled:opacity-35"
+                    >
+                      To Panay
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">

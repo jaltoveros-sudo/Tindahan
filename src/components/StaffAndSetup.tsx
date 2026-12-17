@@ -32,10 +32,10 @@ export function StaffRolesPanel() {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-white sm:grid-cols-2 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+      <div className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border border-slate-200/80 bg-slate-100 sm:grid-cols-2 lg:grid-cols-4">
         {(['owner', 'panay_cashier', 'bodega_keeper', 'ponte_cashier'] as const).map(
           (role) => (
-            <div key={role} className="p-4 text-xs">
+            <div key={role} className="bg-white p-4 text-xs">
               <div className="flex items-center gap-2">
                 <span
                   className={`h-2 w-2 rounded-full ${ROLE_META[role].accentClass}`}
@@ -52,7 +52,77 @@ export function StaffRolesPanel() {
         )}
       </div>
 
-      <div className="rounded-xl border border-slate-200/80 bg-white p-5">
+      {/* Mobile Staff Cards */}
+      <div className="space-y-3 md:hidden">
+        {snapshot.staff.map((member) => {
+          const isSelf = member.id === user?.id;
+          return (
+            <div
+              key={member.id}
+              className="rounded-xl border border-slate-200/80 bg-white p-4"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-semibold text-slate-900">
+                    {member.full_name}
+                    {isSelf ? (
+                      <span className="ml-1.5 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        You
+                      </span>
+                    ) : null}
+                  </p>
+                  <p className="mt-0.5 truncate text-xs text-slate-500">
+                    {member.email}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSelf}
+                  onClick={() =>
+                    handleRoleChange(
+                      member.id,
+                      member.role,
+                      !member.is_active
+                    )
+                  }
+                  className={`min-h-8 shrink-0 rounded-full px-3 py-1 text-[11px] font-semibold uppercase disabled:opacity-50 ${
+                    member.is_active
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {member.is_active ? 'Active' : 'Disabled'}
+                </button>
+              </div>
+              <div className="mt-3 border-t border-slate-100 pt-3">
+                <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                  Assigned Role
+                </label>
+                <select
+                  disabled={isSelf}
+                  value={member.role}
+                  onChange={(e) =>
+                    handleRoleChange(
+                      member.id,
+                      e.target.value as UserRole,
+                      member.is_active
+                    )
+                  }
+                  className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base font-medium text-slate-800 outline-none focus:border-slate-900 disabled:opacity-50 sm:text-xs"
+                >
+                  <option value="owner">Owner / Admin</option>
+                  <option value="panay_cashier">Panay Cashier</option>
+                  <option value="bodega_keeper">Bodega Keeper</option>
+                  <option value="ponte_cashier">Ponte Cashier</option>
+                </select>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Tablet & Desktop Staff Table */}
+      <div className="hidden rounded-xl border border-slate-200/80 bg-white p-5 md:block">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>

@@ -176,7 +176,7 @@ export function DailyClosingView() {
                   key={b}
                   type="button"
                   onClick={() => setBranchFilter(b)}
-                  className={`min-h-8 rounded-md px-3 font-medium transition ${
+                  className={`min-h-8 whitespace-nowrap rounded-md px-3 font-medium transition ${
                     branchFilter === b
                       ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -191,7 +191,7 @@ export function DailyClosingView() {
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            className="inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
           >
             <Printer className="h-3.5 w-3.5" />
             Print Slip
@@ -203,37 +203,37 @@ export function DailyClosingView() {
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="no-print space-y-5 lg:col-span-7">
           {/* Today's Channel Strip */}
-          <div className="grid grid-cols-2 divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-white sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-            <div className="p-4">
+          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-slate-200/80 bg-slate-100 sm:grid-cols-4">
+            <div className="bg-white p-4">
               <p className="text-[11px] font-medium text-slate-500">Cash Sales</p>
-              <p className="mt-1.5 text-lg font-semibold tabular-nums text-slate-950">
+              <p className="mt-1.5 truncate text-base font-semibold tabular-nums text-slate-950 sm:text-lg">
                 {formatPeso(summary.cashSalesTotal)}
               </p>
               <p className="text-[11px] text-slate-400">
                 {summary.cashSalesCount} tx
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-4">
               <p className="text-[11px] font-medium text-slate-500">GCash</p>
-              <p className="mt-1.5 text-lg font-semibold tabular-nums text-slate-950">
+              <p className="mt-1.5 truncate text-base font-semibold tabular-nums text-slate-950 sm:text-lg">
                 {formatPeso(summary.gcashSalesTotal)}
               </p>
               <p className="text-[11px] text-slate-400">
                 {summary.gcashSalesCount} tx
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-4">
               <p className="text-[11px] font-medium text-slate-500">New Utang</p>
-              <p className="mt-1.5 text-lg font-semibold tabular-nums text-rose-600">
+              <p className="mt-1.5 truncate text-base font-semibold tabular-nums text-rose-600 sm:text-lg">
                 {formatPeso(summary.creditIssuedTotal)}
               </p>
               <p className="text-[11px] text-slate-400">
                 {summary.creditIssuedCount} open
               </p>
             </div>
-            <div className="p-4">
+            <div className="bg-white p-4">
               <p className="text-[11px] font-medium text-slate-500">Gross Today</p>
-              <p className="mt-1.5 text-lg font-semibold tabular-nums text-slate-950">
+              <p className="mt-1.5 truncate text-base font-semibold tabular-nums text-slate-950 sm:text-lg">
                 {formatPeso(summary.grossRevenueToday)}
               </p>
               <p className="text-[11px] text-slate-400">
@@ -279,9 +279,11 @@ export function DailyClosingView() {
                 type="number"
                 min="0"
                 step="any"
+                inputMode="decimal"
                 value={openingFloat}
+                onFocus={(e) => e.currentTarget.select()}
                 onChange={(e) => setOpeningFloat(e.target.value)}
-                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-right text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:w-36"
+                className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-right text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:w-36 sm:text-sm"
               />
             </div>
 
@@ -305,7 +307,9 @@ export function DailyClosingView() {
                       type="number"
                       min="0"
                       step="1"
+                      inputMode="numeric"
                       value={billCounts[denom]}
+                      onFocus={(e) => e.currentTarget.select()}
                       onChange={(e) =>
                         setBillCounts((prev) => ({
                           ...prev,
@@ -313,7 +317,7 @@ export function DailyClosingView() {
                         }))
                       }
                       aria-label={`Number of ₱${denom} bills`}
-                      className="mt-2 h-10 w-full rounded-lg border border-slate-200 bg-[#F7F8FA] px-2.5 text-center text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 focus:bg-white"
+                      className="mt-2 h-10 w-full rounded-lg border border-slate-200 bg-[#F7F8FA] px-2.5 text-center text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 focus:bg-white sm:text-sm"
                     />
                   </div>
                 );
@@ -329,9 +333,11 @@ export function DailyClosingView() {
                   type="number"
                   min="0"
                   step="any"
+                  inputMode="decimal"
                   value={coinsTotal}
+                  onFocus={(e) => e.currentTarget.select()}
                   onChange={(e) => setCoinsTotal(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-right text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-right text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
                 />
               </div>
               <div>
@@ -343,7 +349,7 @@ export function DailyClosingView() {
                   value={closingNotes}
                   onChange={(e) => setClosingNotes(e.target.value)}
                   placeholder="Optional shift note"
-                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
                 />
               </div>
             </div>
@@ -362,7 +368,11 @@ export function DailyClosingView() {
                 {Math.abs(variance) < 0.01 ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                 ) : (
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                  <AlertTriangle
+                    className={`h-4 w-4 shrink-0 ${
+                      variance > 0 ? 'text-amber-600' : 'text-rose-600'
+                    }`}
+                  />
                 )}
                 <div>
                   <p className="text-xs font-semibold">

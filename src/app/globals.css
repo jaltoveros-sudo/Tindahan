@@ -9,12 +9,38 @@
   --ink-muted: #64748b;
 }
 
+html,
+body {
+  overflow-x: clip;
+}
+
 body {
   font-family: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
   background-color: var(--surface-canvas);
   color: var(--ink-primary);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* Prevent 300ms double-tap zoom delay on rapid POS touch interactions */
+button,
+[role="button"],
+a,
+input,
+select {
+  touch-action: manipulation;
+}
+
+/* Remove cramped browser number input spinners across POS currency & count fields */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
 }
 
 /* Subtle refined scrollbars */

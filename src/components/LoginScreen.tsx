@@ -48,21 +48,26 @@ export function LoginScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   async function handleSupabaseSubmit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
+    setErrorMsg(null);
     try {
       await signInWithSupabase(email, password);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Invalid email or password');
+      const message =
+        err instanceof Error ? err.message : 'Invalid email or password';
+      setErrorMsg(message);
+      pushToast('error', message);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F8FA] px-4 py-12">
+    <div className="flex min-h-dvh flex-col items-center justify-center bg-[#F7F8FA] px-4 py-10">
       <div className="w-full max-w-md">
         {/* Clean Brand Header */}
         <div className="mb-8 text-center">
@@ -99,10 +104,14 @@ export function LoginScreen() {
                     type="email"
                     required
                     autoComplete="email"
+                    inputMode="email"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
                     placeholder="owner@tindahan.ph"
-                    className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
+                    className="h-11 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
                   />
                 </div>
                 <div>
@@ -115,15 +124,26 @@ export function LoginScreen() {
                     autoComplete="current-password"
                     minLength={6}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
                     placeholder="••••••••"
-                    className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
+                    className="h-11 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
                   />
                 </div>
+                {errorMsg ? (
+                  <p
+                    role="alert"
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700"
+                  >
+                    {errorMsg}
+                  </p>
+                ) : null}
                 <button
                   type="submit"
                   disabled={busy}
-                  className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 sm:h-10"
                 >
                   {busy ? 'Signing in...' : 'Sign In'}
                   <ArrowRight className="h-3.5 w-3.5" />

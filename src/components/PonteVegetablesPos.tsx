@@ -24,6 +24,7 @@ import {
   formatPeso,
   formatQty,
   formatUnitLabel,
+  getSmartCashPresets,
   round2,
 } from '@/lib/format';
 import type { CartItem, PaymentMethod, Product, Sale } from '@/types/pos';
@@ -33,6 +34,8 @@ interface PonteVegetablesPosProps {
 }
 
 type PonteSubTab = 'pos' | 'stock';
+
+const PONTE_CART_KEY = 'agripos_cart_ponte_v1';
 
 export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) {
   const {
@@ -47,6 +50,8 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartHydrated, setCartHydrated] = useState(false);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
 
   const [numpadTarget, setNumpadTarget] = useState<
@@ -71,6 +76,26 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
   const [priceDrafts, setPriceDrafts] = useState<Record<number, string>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(PONTE_CART_KEY);
+      if (saved) setCart(JSON.parse(saved) as CartItem[]);
+    } catch {
+      // ignore
+    } finally {
+      setCartHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cartHydrated) return;
+    try {
+      window.sessionStorage.setItem(PONTE_CART_KEY, JSON.stringify(cart));
+    } catch {
+      // ignore
+    }
+  }, [cart, cartHydrated]);
+
   const vegProducts = useMemo(
     () => snapshot.products.filter((p) => p.product_line === 'vegetables' && p.is_active),
     [snapshot.products]
@@ -94,6 +119,17 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
     () => new Map(snapshot.products.map((p) => [p.id, p])),
     [snapshot.products]
   );
+
+  const inBasketByProduct = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const item of cart) {
+      map.set(
+        item.product_id,
+        `${formatQty(item.qty)} ${formatUnitLabel(item.sale_unit, item.qty)}`
+      );
+    }
+    return map;
+  }, [cart]);
 
   const quickPickVeg = useMemo(() => {
     const counts = new Map<number, number>();
@@ -155,16 +191,50 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         },
       ];
     });
+    setQtyDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
   }
 
   function updateCartQty(key: string, nextQty: number) {
     if (nextQty <= 0) {
       setCart((prev) => prev.filter((c) => c.key !== key));
+      setQtyDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
       return;
     }
     setCart((prev) =>
       prev.map((c) => (c.key === key ? { ...c, qty: round2(nextQty) } : c))
     );
+    setQtyDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+  }
+
+  function commitQtyDraft(item: CartItem) {
+    const raw = qtyDrafts[item.key];
+    if (raw === undefined) return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const normalized =
+        item.sale_unit === 'kg' ? round2(parsed) : Math.max(1, Math.round(parsed));
+      updateCartQty(item.key, normalized);
+    } else {
+      setQtyDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[item.key];
+        return copy;
+      });
+    }
   }
 
   const shortages = useMemo(() => {
@@ -184,16 +254,32 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
     () => round2(cart.reduce((sum, c) => sum + c.qty * c.unit_price, 0)),
     [cart]
   );
-  const parsedDiscount = Math.max(0, Number(discount) || 0);
-  const total = Math.max(0, round2(subtotal - parsedDiscount));
+  const rawDiscount = Math.max(0, Number(discount) || 0);
+  const effectiveDiscount = Math.min(subtotal, round2(rawDiscount));
+  const discountExceeded = rawDiscount > subtotal && subtotal > 0;
+  const total = Math.max(0, round2(subtotal - effectiveDiscount));
+
   const parsedTendered =
     paymentMethod === 'credit'
       ? 0
       : paymentMethod === 'gcash'
         ? total
         : Number(tendered) || 0;
+  const cashShortBy =
+    paymentMethod === 'cash' && total > 0 && parsedTendered < total
+      ? round2(total - parsedTendered)
+      : 0;
   const changeAmount =
     paymentMethod === 'cash' ? Math.max(0, round2(parsedTendered - total)) : 0;
+
+  const smartCashPresets = useMemo(() => getSmartCashPresets(total), [total]);
+
+  const canSubmit =
+    cart.length > 0 &&
+    !submitting &&
+    shortages.length === 0 &&
+    (paymentMethod !== 'cash' || parsedTendered >= total) &&
+    (paymentMethod !== 'credit' || customerName.trim().length > 0);
 
   async function executeCheckout() {
     if (cart.length === 0 || submitting) return;
@@ -206,7 +292,10 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
       return;
     }
     if (paymentMethod === 'cash' && parsedTendered < total) {
-      pushToast('error', 'Cash received must cover the total.');
+      pushToast(
+        'error',
+        `Cash received is short by ${formatPeso(total - parsedTendered)}.`
+      );
       return;
     }
 
@@ -216,7 +305,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         branch_code: 'ponte',
         payment_method: paymentMethod,
         customer_name: customerName,
-        discount: parsedDiscount,
+        discount: effectiveDiscount,
         amount_tendered:
           paymentMethod === 'cash'
             ? parsedTendered
@@ -231,6 +320,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         })),
       });
       setCart([]);
+      setQtyDrafts({});
       setCustomerName('');
       setDiscount('0');
       setTendered('');
@@ -244,14 +334,16 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
     }
   }
 
-  function handleCheckout(e: React.FormEvent) {
-    e.preventDefault();
-    void executeCheckout();
-  }
+  const checkoutRef = useRef(executeCheckout);
+  checkoutRef.current = executeCheckout;
+
+  const modalOpen =
+    numpadTarget !== null || stockModal !== null || pendingSpoilageConfirm;
 
   useEffect(() => {
     if (subTab !== 'pos') return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (modalOpen) return;
       if (
         e.key === '/' &&
         document.activeElement?.tagName !== 'INPUT' &&
@@ -259,14 +351,19 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
       ) {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && cart.length > 0) {
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canSubmit) {
         e.preventDefault();
-        void executeCheckout();
+        void checkoutRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [subTab, modalOpen, canSubmit]);
+
+  function handleCheckout(e: React.FormEvent) {
+    e.preventDefault();
+    void executeCheckout();
+  }
 
   async function commitStockModal() {
     if (!stockModal) return;
@@ -336,7 +433,10 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         {cart.length > 0 ? (
           <button
             type="button"
-            onClick={() => setCart([])}
+            onClick={() => {
+              setCart([]);
+              setQtyDrafts({});
+            }}
             className="text-xs font-medium text-slate-400 transition hover:text-rose-600"
           >
             Clear
@@ -347,7 +447,10 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         <div className="flex justify-end border-b border-slate-100 px-5 py-2 xl:hidden">
           <button
             type="button"
-            onClick={() => setCart([])}
+            onClick={() => {
+              setCart([]);
+              setQtyDrafts({});
+            }}
             className="text-xs font-medium text-rose-600"
           >
             Clear Basket
@@ -355,6 +458,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         </div>
       ) : null}
 
+      {/* 2-Line POS Ticket Rows */}
       <div className="max-h-72 divide-y divide-slate-100 overflow-y-auto px-5">
         {cart.length === 0 ? (
           <div className="py-12 text-center text-xs text-slate-400">
@@ -362,68 +466,78 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           </div>
         ) : (
           cart.map((item) => (
-            <div
-              key={item.key}
-              className="flex items-center justify-between gap-2 py-3.5"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-slate-900">
+            <div key={item.key} className="space-y-2 py-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[13px] font-semibold leading-snug text-slate-900">
                   {item.product_name}
                 </p>
-                <p className="mt-0.5 text-[11px] tabular-nums text-slate-400">
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="text-xs font-semibold tabular-nums text-slate-950">
+                    {formatPeso(item.qty * item.unit_price)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateCartQty(item.key, 0)}
+                    className="rounded p-1 text-slate-300 hover:bg-rose-50 hover:text-rose-600"
+                    aria-label={`Remove ${item.product_name}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] tabular-nums text-slate-400">
                   {formatPeso(item.unit_price)}/{item.sale_unit}
-                </p>
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateCartQty(
-                      item.key,
-                      item.qty - (item.sale_unit === 'kg' ? 0.25 : 1)
-                    )
-                  }
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-                  aria-label="Decrease quantity"
-                >
-                  <Minus className="h-3 w-3" />
-                </button>
-                <input
-                  type="number"
-                  step={item.sale_unit === 'kg' ? 'any' : '1'}
-                  min={item.sale_unit === 'kg' ? '0.05' : '1'}
-                  value={item.qty}
-                  onChange={(e) =>
-                    updateCartQty(item.key, Number(e.target.value))
-                  }
-                  className="h-9 w-12 rounded-lg border border-slate-200 text-center text-xs font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    updateCartQty(
-                      item.key,
-                      item.qty + (item.sale_unit === 'kg' ? 0.25 : 1)
-                    )
-                  }
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-                  aria-label="Increase quantity"
-                >
-                  <Plus className="h-3 w-3" />
-                </button>
-              </div>
-              <div className="w-20 text-right">
-                <p className="text-xs font-semibold tabular-nums text-slate-900">
-                  {formatPeso(item.qty * item.unit_price)}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => updateCartQty(item.key, 0)}
-                  className="mt-1 inline-flex p-0.5 text-slate-300 hover:text-rose-600"
-                  aria-label="Remove item"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCartQty(
+                        item.key,
+                        round2(item.qty - (item.sale_unit === 'kg' ? 0.25 : 1))
+                      )
+                    }
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 active:scale-95"
+                    aria-label="Decrease quantity"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <input
+                    type="text"
+                    inputMode={item.sale_unit === 'kg' ? 'decimal' : 'numeric'}
+                    value={qtyDrafts[item.key] ?? String(item.qty)}
+                    onChange={(e) =>
+                      setQtyDrafts((prev) => ({
+                        ...prev,
+                        [item.key]: e.target.value,
+                      }))
+                    }
+                    onBlur={() => commitQtyDraft(item)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitQtyDraft(item);
+                      }
+                    }}
+                    aria-label={`Quantity for ${item.product_name}`}
+                    className="h-9 w-14 rounded-lg border border-slate-200 text-center text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCartQty(
+                        item.key,
+                        round2(item.qty + (item.sale_unit === 'kg' ? 0.25 : 1))
+                      )
+                    }
+                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 active:scale-95"
+                    aria-label="Increase quantity"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
             </div>
           ))
@@ -454,12 +568,18 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
             <input
               type="number"
               min="0"
+              max={subtotal}
               step="any"
               value={discount}
               onChange={(e) => setDiscount(e.target.value)}
-              className="h-8 w-24 rounded-lg border border-slate-200 bg-white px-2 text-right text-xs font-medium tabular-nums text-slate-900 outline-none focus:border-slate-900"
+              className="h-9 w-24 rounded-lg border border-slate-200 bg-white px-2 text-right text-base font-medium tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:h-8 sm:text-xs"
             />
           </div>
+          {discountExceeded ? (
+            <p className="text-right text-[10px] font-medium text-amber-700">
+              Discount capped at subtotal ({formatPeso(subtotal)}).
+            </p>
+          ) : null}
           <div className="flex justify-between border-t border-slate-200/70 pt-2.5 text-base font-semibold tabular-nums text-slate-950">
             <span>Total</span>
             <span>{formatPeso(total)}</span>
@@ -501,7 +621,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
               : 'Buyer name (optional)'
           }
           required={paymentMethod === 'credit'}
-          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
         />
 
         {paymentMethod === 'cash' ? (
@@ -517,35 +637,42 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                   step="any"
                   value={tendered}
                   onChange={(e) => setTendered(e.target.value)}
-                  placeholder={total.toFixed(2)}
-                  className="h-10 w-28 rounded-lg border border-slate-200 bg-white px-3 text-right text-sm font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                  placeholder="Enter cash..."
+                  className="h-10 w-32 rounded-lg border border-slate-200 bg-white px-3 text-right text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => setNumpadTarget({ kind: 'cash' })}
-                  className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-900"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-900"
                   aria-label="Open cash keypad"
                 >
                   <Calculator className="h-4 w-4" />
                 </button>
               </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {[total, 100, 200, 500, 1000].map((amt, idx) => (
+            <div className="grid grid-cols-4 gap-1.5">
+              {smartCashPresets.map((preset) => (
                 <button
-                  key={idx}
+                  key={preset.label}
                   type="button"
-                  onClick={() => setTendered(String(amt))}
-                  className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-medium tabular-nums text-slate-600 hover:border-slate-300 hover:text-slate-950"
+                  onClick={() => setTendered(String(preset.value))}
+                  className="min-h-9 rounded-lg border border-slate-200 bg-white px-1.5 text-[11px] font-medium tabular-nums text-slate-700 hover:border-slate-400 hover:text-slate-950"
                 >
-                  {idx === 0 ? 'Exact' : `₱${amt.toLocaleString()}`}
+                  {preset.label}
                 </button>
               ))}
             </div>
-            <div className="flex justify-between rounded-lg border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-xs font-semibold tabular-nums text-emerald-800">
-              <span>Change</span>
-              <span>{formatPeso(changeAmount)}</span>
-            </div>
+            {cashShortBy > 0 ? (
+              <div className="flex justify-between rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs font-medium tabular-nums text-amber-800">
+                <span>Still needed</span>
+                <span>{formatPeso(cashShortBy)}</span>
+              </div>
+            ) : (
+              <div className="flex justify-between rounded-lg border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-xs font-semibold tabular-nums text-emerald-800">
+                <span>Change</span>
+                <span>{formatPeso(changeAmount)}</span>
+              </div>
+            )}
           </div>
         ) : null}
 
@@ -554,12 +681,12 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           value={saleNotes}
           onChange={(e) => setSaleNotes(e.target.value)}
           placeholder="Receipt note (optional)"
-          className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+          className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-9 sm:text-xs"
         />
 
         <button
           type="submit"
-          disabled={cart.length === 0 || submitting || shortages.length > 0}
+          disabled={!canSubmit}
           className="min-h-11 w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold tabular-nums text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-35"
         >
           {submitting
@@ -577,10 +704,10 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
   );
 
   return (
-    <div className="space-y-6 pb-20 xl:pb-0">
-      {/* Clean Editorial Header */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div>
+    <div className="space-y-6 pb-24 xl:pb-0">
+      {/* Editorial Header */}
+      <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-end">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />
             <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
@@ -592,11 +719,11 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           </p>
         </div>
 
-        <div className="inline-flex self-start rounded-lg bg-slate-200/70 p-0.5 text-xs">
+        <div className="inline-flex max-w-full shrink-0 self-start overflow-x-auto rounded-lg bg-slate-200/70 p-0.5 text-xs">
           <button
             type="button"
             onClick={() => setSubTab('pos')}
-            className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+            className={`min-h-9 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
               subTab === 'pos'
                 ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -607,7 +734,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           <button
             type="button"
             onClick={() => setSubTab('stock')}
-            className={`min-h-9 rounded-md px-3.5 font-medium transition ${
+            className={`min-h-9 whitespace-nowrap rounded-md px-3.5 font-medium transition ${
               subTab === 'stock'
                 ? 'bg-white font-semibold text-slate-950 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
@@ -648,16 +775,17 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
               </div>
             ) : null}
 
-            <div className="flex flex-col gap-2.5 sm:flex-row">
-              <div className="relative flex-1">
+            {/* Dedicated Search Row + Clean Category Row */}
+            <div className="space-y-2.5">
+              <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   ref={searchInputRef}
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search produce... (/)"
-                  className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-sm text-slate-900 outline-none focus:border-slate-400"
+                  placeholder="Search vegetables (sibuyas, kamatis, pechay)... (/)"
+                  className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-base text-slate-900 outline-none focus:border-slate-400 sm:text-sm"
                 />
               </div>
               <div className="flex flex-wrap gap-1.5">
@@ -666,7 +794,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                     key={cat}
                     type="button"
                     onClick={() => setCategory(cat)}
-                    className={`min-h-10 rounded-xl px-3.5 text-xs font-medium transition ${
+                    className={`min-h-9 whitespace-nowrap rounded-lg px-3 text-xs font-medium transition ${
                       category === cat
                         ? 'bg-slate-900 font-semibold text-white'
                         : 'border border-slate-200/80 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
@@ -678,41 +806,52 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
               </div>
             </div>
 
-            {/* Decluttered Minimal Produce Cards */}
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
               {filteredVeg.map((prod) => {
                 const avail = ponteStockMap.get(prod.id) ?? 0;
                 const unit = prod.veg_unit ?? 'kg';
                 const isLow = avail <= prod.low_stock_threshold;
                 const presets = unit === 'kg' ? [0.25, 0.5, 1] : [1, 2, 3];
+                const inBasket = inBasketByProduct.get(prod.id);
 
                 return (
                   <div
                     key={prod.id}
-                    className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-4 transition hover:border-slate-300"
+                    className={`flex flex-col justify-between rounded-xl border bg-white p-4 transition ${
+                      inBasket
+                        ? 'border-slate-900/30 ring-1 ring-slate-900/10'
+                        : 'border-slate-200/80 hover:border-slate-300'
+                    }`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <h3 className="truncate text-sm font-semibold text-slate-950">
-                          {prod.name}
-                        </h3>
-                        <p className="mt-0.5 text-xs text-slate-400">
-                          {prod.category} ·{' '}
-                          <span
-                            className={`tabular-nums ${
-                              isLow ? 'font-medium text-rose-600' : ''
-                            }`}
-                          >
-                            {formatQty(avail)} {formatUnitLabel(unit, avail)} left
-                          </span>
-                        </p>
+                    <div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-semibold leading-snug text-slate-950">
+                            {prod.name}
+                          </h3>
+                          <p className="mt-0.5 text-xs text-slate-400">
+                            {prod.category} ·{' '}
+                            <span
+                              className={`tabular-nums ${
+                                isLow ? 'font-medium text-rose-600' : ''
+                              }`}
+                            >
+                              {formatQty(avail)} {formatUnitLabel(unit, avail)} left
+                            </span>
+                          </p>
+                        </div>
+                        <div className="shrink-0 text-right tabular-nums">
+                          <p className="text-sm font-semibold text-slate-950">
+                            {formatPeso(prod.unit_price ?? 0)}
+                          </p>
+                          <p className="text-[11px] text-slate-400">per {unit}</p>
+                        </div>
                       </div>
-                      <div className="shrink-0 text-right tabular-nums">
-                        <p className="text-sm font-semibold text-slate-950">
-                          {formatPeso(prod.unit_price ?? 0)}
-                        </p>
-                        <p className="text-[11px] text-slate-400">per {unit}</p>
-                      </div>
+                      {inBasket ? (
+                        <div className="mt-2 inline-flex items-center rounded-full bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold tabular-nums text-white">
+                          In basket: {inBasket}
+                        </div>
+                      ) : null}
                     </div>
 
                     <div className="mt-4 grid grid-cols-4 gap-1.5 border-t border-slate-100 pt-3.5">
@@ -752,7 +891,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         </div>
       ) : null}
 
-      {/* SUB-TAB 2: DAILY PRICES & STOCK */}
+      {/* SUB-TAB 2: DAILY PRICES & STOCK (Mobile Cards + Desktop Table) */}
       {subTab === 'stock' ? (
         <div className="space-y-5">
           <div className="rounded-xl border border-slate-200/80 bg-white p-5">
@@ -763,7 +902,86 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
               Update selling prices inline or log fresh deliveries and spoiled produce.
             </p>
 
-            <div className="mt-4 overflow-x-auto">
+            {/* Mobile Card List */}
+            <div className="mt-4 space-y-3 md:hidden">
+              {vegProducts.map((p) => {
+                const avail = ponteStockMap.get(p.id) ?? 0;
+                const draft = priceDrafts[p.id];
+                const changed =
+                  draft !== undefined && Number(draft) !== (p.unit_price ?? 0);
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-xl border border-slate-200/80 p-3.5 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-slate-900">{p.name}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {p.category} · {p.veg_unit}
+                        </p>
+                      </div>
+                      <span className="font-semibold tabular-nums text-slate-950">
+                        {formatQty(avail)} {p.veg_unit}
+                      </span>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Daily Price (₱)</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min="1"
+                          step="any"
+                          value={draft ?? String(p.unit_price ?? 0)}
+                          onChange={(e) =>
+                            setPriceDrafts((prev) => ({
+                              ...prev,
+                              [p.id]: e.target.value,
+                            }))
+                          }
+                          className="h-9 w-24 rounded-lg border border-slate-200 px-2.5 text-right text-base font-semibold tabular-nums text-slate-900 sm:text-xs"
+                        />
+                        {changed ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSaveDailyPrice(p)}
+                            className="h-9 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white"
+                          >
+                            Save
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="mt-3 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStockModal({ product: p, mode: 'supplier_in' });
+                          setStockQty('15');
+                        }}
+                        className="min-h-10 rounded-lg border border-slate-200 bg-white font-medium text-slate-800"
+                      >
+                        + Restock
+                      </button>
+                      <button
+                        type="button"
+                        disabled={avail <= 0}
+                        onClick={() => {
+                          setStockModal({ product: p, mode: 'spoilage' });
+                          setStockQty('1');
+                        }}
+                        className="min-h-10 rounded-lg border border-slate-200 bg-white font-medium text-rose-600 disabled:opacity-40"
+                      >
+                        Spoilage
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="mt-4 hidden overflow-x-auto md:block">
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-100 text-[11px] font-medium tracking-wider text-slate-400 uppercase">
@@ -788,7 +1006,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                             {p.category} · {p.veg_unit}
                           </div>
                         </td>
-                        <td className="py-3.5 pr-3 font-semibold tabular-nums text-slate-900">
+                        <td className="py-3.5 pr-3 whitespace-nowrap font-semibold tabular-nums text-slate-900">
                           {formatQty(avail)} {p.veg_unit}
                         </td>
                         <td className="py-3.5 pr-3">
@@ -874,7 +1092,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                       <td className="py-3 pr-3 font-medium text-slate-900">
                         {productMap.get(m.product_id)?.name ?? `#${m.product_id}`}
                       </td>
-                      <td className="py-3 pr-3">
+                      <td className="py-3 pr-3 whitespace-nowrap">
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
                             m.movement_type === 'spoilage'
@@ -885,7 +1103,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                           {m.movement_type.replace('_', ' ')}
                         </span>
                       </td>
-                      <td className="py-3 pr-3 font-semibold tabular-nums">
+                      <td className="py-3 pr-3 whitespace-nowrap font-semibold tabular-nums">
                         <span
                           className={
                             m.unit_delta >= 0 ? 'text-emerald-700' : 'text-rose-600'
@@ -969,13 +1187,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                   { label: '5', value: 5 },
                   { label: '10', value: 10 },
                 ]
-            : [
-                { label: 'Exact', value: total },
-                { label: '₱100', value: 100 },
-                { label: '₱200', value: 200 },
-                { label: '₱500', value: 500 },
-                { label: '₱1,000', value: 1000 },
-              ]
+            : smartCashPresets
         }
         confirmLabel={numpadTarget?.kind === 'weigh' ? 'Add to Basket' : 'Set Cash'}
         onConfirm={(val) => {
@@ -1029,7 +1241,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                   required
                   value={stockQty}
                   onChange={(e) => setStockQty(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-slate-200 px-3 font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base font-semibold tabular-nums text-slate-900 outline-none focus:border-slate-900 sm:text-sm"
                 />
               </div>
               <div>
@@ -1045,7 +1257,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                       ? 'e.g. Wilted leaves / bruised produce'
                       : 'e.g. Morning bagsakan supplier'
                   }
-                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-xs text-slate-900 outline-none focus:border-slate-900"
+                  className="h-10 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:text-xs"
                 />
               </div>
             </div>
