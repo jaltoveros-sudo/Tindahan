@@ -43,31 +43,19 @@ const DEMO_ROLES: Array<{
 ];
 
 export function LoginScreen() {
-  const {
-    mode,
-    signInDemoRole,
-    signInWithSupabase,
-    signUpWithSupabase,
-    pushToast,
-  } = usePos();
+  const { mode, signInDemoRole, signInWithSupabase, pushToast } = usePos();
 
-  const [authTab, setAuthTab] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [fullName, setFullName] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function handleSupabaseSubmit(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     try {
-      if (authTab === 'signin') {
-        await signInWithSupabase(email, password);
-      } else {
-        await signUpWithSupabase(email, password, fullName);
-      }
+      await signInWithSupabase(email, password);
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Authentication error');
+      pushToast('error', err instanceof Error ? err.message : 'Invalid email or password');
     } finally {
       setBusy(false);
     }
@@ -93,47 +81,16 @@ export function LoginScreen() {
         <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
           {mode === 'supabase' ? (
             <div>
-              <div className="grid grid-cols-2 rounded-lg bg-slate-100 p-1 text-xs font-medium">
-                <button
-                  type="button"
-                  onClick={() => setAuthTab('signin')}
-                  className={`rounded-md py-1.5 transition ${
-                    authTab === 'signin'
-                      ? 'bg-white font-semibold text-slate-950 shadow-2xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  Sign In
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAuthTab('signup')}
-                  className={`rounded-md py-1.5 transition ${
-                    authTab === 'signup'
-                      ? 'bg-white font-semibold text-slate-950 shadow-2xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  Create Account
-                </button>
+              <div className="mb-5">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Staff Sign In
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Enter your assigned store credentials to open your branch workspace.
+                </p>
               </div>
 
-              <form onSubmit={handleSupabaseSubmit} className="mt-5 space-y-4">
-                {authTab === 'signup' ? (
-                  <div>
-                    <label className="mb-1.5 block text-xs font-medium text-slate-700">
-                      Full Name
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={fullName}
-                      onChange={(e) => setFullName(e.target.value)}
-                      placeholder="Ate Liza"
-                      className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
-                    />
-                  </div>
-                ) : null}
+              <form onSubmit={handleSupabaseSubmit} className="space-y-4">
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-slate-700">
                     Email
@@ -141,9 +98,10 @@ export function LoginScreen() {
                   <input
                     type="email"
                     required
+                    autoComplete="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="staff@yourstore.ph"
+                    placeholder="owner@tindahan.ph"
                     className="h-10 w-full rounded-lg border border-slate-200 px-3 text-sm text-slate-900 outline-none focus:border-slate-900"
                   />
                 </div>
@@ -154,6 +112,7 @@ export function LoginScreen() {
                   <input
                     type="password"
                     required
+                    autoComplete="current-password"
                     minLength={6}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -166,11 +125,7 @@ export function LoginScreen() {
                   disabled={busy}
                   className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
                 >
-                  {busy
-                    ? 'Please wait...'
-                    : authTab === 'signin'
-                      ? 'Continue'
-                      : 'Create Staff Account'}
+                  {busy ? 'Signing in...' : 'Sign In'}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </form>
@@ -220,7 +175,7 @@ export function LoginScreen() {
 
         <p className="mt-5 text-center text-[11px] text-slate-400">
           {mode === 'supabase'
-            ? 'Protected by Supabase Auth & PostgreSQL Row Level Security'
+            ? 'Private Store POS · Contact Owner for staff account access'
             : 'Add Supabase keys in .env.local anytime to enable live cloud sync'}
         </p>
       </div>
