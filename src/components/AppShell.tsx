@@ -163,7 +163,11 @@ export function AppShell() {
     );
   }
 
-  const allowedNav = NAV_ITEMS.filter((item) => canAccessTab(user.role, item.id));
+  const allowedNav = NAV_ITEMS.filter(
+    (item) =>
+      canAccessTab(user.role, item.id) &&
+      !(mode === 'supabase' && item.id === 'setup')
+  );
   const opsNav = allowedNav.filter((i) => i.group === 'operations');
   const mgmtNav = allowedNav.filter((i) => i.group === 'management');
 

@@ -28,7 +28,7 @@ export function StaffRolesPanel() {
           Staff &amp; Roles
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          Branch isolation is enforced in both the interface and PostgreSQL Row Level Security.
+          Manage staff accounts and control which branch each person can access.
         </p>
       </div>
 

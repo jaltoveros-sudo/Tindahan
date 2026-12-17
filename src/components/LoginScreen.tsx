@@ -172,12 +172,6 @@ export function LoginScreen() {
             </div>
           )}
         </div>
-
-        <p className="mt-5 text-center text-[11px] text-slate-400">
-          {mode === 'supabase'
-            ? 'Private Store POS · Contact Owner for staff account access'
-            : 'Add Supabase keys in .env.local anytime to enable live cloud sync'}
-        </p>
       </div>
     </div>
   );
