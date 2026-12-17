@@ -25,7 +25,10 @@ export type MovementType =
   | 'sack_open'
   | 'sale'
   | 'spoilage'
-  | 'adjustment';
+  | 'adjustment'
+  | 'void_return'
+  | 'cycle_count'
+  | 'damaged_sack';
 
 export type WorkspaceTab =
   | 'dashboard'
@@ -141,10 +144,78 @@ export interface Sale {
   total_profit: number;
   amount_tendered: number;
   change_amount: number;
+  amount_paid: number;
+  is_voided: boolean;
+  voided_at?: string | null;
+  voided_by_name?: string | null;
+  void_reason?: string | null;
+  client_tx_id?: string | null;
   notes: string | null;
   created_at: string;
   paid_at: string | null;
   items: SaleItem[];
+}
+
+export interface CreditPayment {
+  id: number;
+  sale_id: number;
+  branch_code: 'panay' | 'ponte';
+  amount: number;
+  payment_method: Exclude<PaymentMethod, 'credit'>;
+  notes: string | null;
+  received_by_name: string;
+  created_at: string;
+}
+
+export interface ShiftClosing {
+  id: number;
+  branch_code: 'all' | 'panay' | 'ponte';
+  closed_by_name: string;
+  opening_float: number;
+  cash_sales: number;
+  gcash_sales: number;
+  credit_issued: number;
+  utang_collected_cash: number;
+  expected_cash: number;
+  counted_cash: number;
+  variance: number;
+  denominations: Record<string, number | string>;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PriceChangeAudit {
+  id: number;
+  product_id: number;
+  product_name: string;
+  field_name: string;
+  old_price: number | null;
+  new_price: number;
+  reason: string | null;
+  changed_by_name: string;
+  created_at: string;
+}
+
+export interface SaveShiftClosingInput {
+  branch_code: 'all' | 'panay' | 'ponte';
+  opening_float: number;
+  cash_sales: number;
+  gcash_sales: number;
+  credit_issued: number;
+  utang_collected_cash: number;
+  expected_cash: number;
+  counted_cash: number;
+  denominations: Record<string, number | string>;
+  notes?: string;
+}
+
+export interface BodegaAuditInput {
+  product_id: number;
+  action: 'cycle_count' | 'damaged_sack';
+  actual_sacks?: number;
+  damaged_sacks?: number;
+  salvaged_kg?: number;
+  notes?: string;
 }
 
 export interface CartItem {
@@ -165,6 +236,9 @@ export interface PosSnapshot {
   movements: InventoryMovement[];
   sales: Sale[];
   staff: StaffProfile[];
+  creditPayments: CreditPayment[];
+  shiftClosings: ShiftClosing[];
+  priceAudits: PriceChangeAudit[];
 }
 
 export interface CheckoutInput {
@@ -174,6 +248,7 @@ export interface CheckoutInput {
   discount: number;
   amount_tendered: number;
   notes?: string;
+  client_tx_id?: string;
   items: Array<{
     product_id: number;
     sale_unit: SaleUnit;
@@ -198,6 +273,8 @@ export interface NewProductInput {
   low_stock_threshold: number;
   initial_stock?: number;
 }
+
+export const CASHIER_MAX_DISCOUNT_RATIO = 0.1;
 
 export const ROLE_META: Record<
   UserRole,

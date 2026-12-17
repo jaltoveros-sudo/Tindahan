@@ -13,6 +13,11 @@ export const metadata: Metadata = {
   title: 'AgriPOS Unified — Panay Feeds • Bodega Warehouse • Ponte Vegetables',
   description:
     'Unified multi-branch Point of Sale and Inventory system for Panay Feeds Store, Bodega Feeds Warehouse, and Ponte Fresh Vegetables Market.',
+  appleWebApp: {
+    capable: true,
+    title: 'AgriPOS',
+    statusBarStyle: 'default',
+  },
 };
 
 export const viewport: Viewport = {

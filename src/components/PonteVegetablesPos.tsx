@@ -27,7 +27,13 @@ import {
   getSmartCashPresets,
   round2,
 } from '@/lib/format';
-import type { CartItem, PaymentMethod, Product, Sale } from '@/types/pos';
+import {
+  CASHIER_MAX_DISCOUNT_RATIO,
+  type CartItem,
+  type PaymentMethod,
+  type Product,
+  type Sale,
+} from '@/types/pos';
 
 interface PonteVegetablesPosProps {
   onSaleComplete: (sale: Sale) => void;
@@ -40,11 +46,13 @@ const PONTE_CART_KEY = 'agripos_cart_ponte_v1';
 export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) {
   const {
     snapshot,
+    user,
     completePosSale,
     adjustPonteStock,
-    updateProductPricing,
+    updatePontePrice,
     pushToast,
   } = usePos();
+  const isOwner = user?.role === 'owner';
 
   const [subTab, setSubTab] = useState<PonteSubTab>('pos');
   const [search, setSearch] = useState('');
@@ -255,8 +263,11 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
     [cart]
   );
   const rawDiscount = Math.max(0, Number(discount) || 0);
-  const effectiveDiscount = Math.min(subtotal, round2(rawDiscount));
-  const discountExceeded = rawDiscount > subtotal && subtotal > 0;
+  const maxAllowedDiscount = isOwner
+    ? subtotal
+    : round2(subtotal * CASHIER_MAX_DISCOUNT_RATIO);
+  const effectiveDiscount = Math.min(maxAllowedDiscount, round2(rawDiscount));
+  const discountExceeded = rawDiscount > maxAllowedDiscount && subtotal > 0;
   const total = Math.max(0, round2(subtotal - effectiveDiscount));
 
   const parsedTendered =
@@ -410,7 +421,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
       return;
     }
     try {
-      await updateProductPricing(prod.id, { unit_price: nextPrice });
+      await updatePontePrice(prod.id, nextPrice, 'Morning market price update');
       setPriceDrafts((prev) => {
         const copy = { ...prev };
         delete copy[prod.id];
@@ -418,6 +429,23 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
       });
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : 'Price update failed');
+    }
+  }
+
+  async function handleAfternoonMarkdown(prod: Product) {
+    const current = prod.unit_price ?? 0;
+    if (current <= 1) return;
+    const discounted = Math.max(1, Math.round(current * 0.8));
+    try {
+      await updatePontePrice(prod.id, discounted, 'Afternoon clearance (-20%)');
+      setPriceDrafts((prev) => {
+        if (!(prod.id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[prod.id];
+        return copy;
+      });
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Markdown failed');
     }
   }
 
@@ -577,7 +605,9 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           </div>
           {discountExceeded ? (
             <p className="text-right text-[10px] font-medium text-amber-700">
-              Discount capped at subtotal ({formatPeso(subtotal)}).
+              {isOwner
+                ? `Discount capped at subtotal (${formatPeso(subtotal)}).`
+                : `Cashier discount capped at 10% (${formatPeso(maxAllowedDiscount)}).`}
             </p>
           ) : null}
           <div className="flex justify-between border-t border-slate-200/70 pt-2.5 text-base font-semibold tabular-nums text-slate-950">
@@ -784,7 +814,30 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search vegetables (sibuyas, kamatis, pechay)... (/)"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const code = search.trim().toLowerCase();
+                      if (!code) return;
+                      const exact = vegProducts.find(
+                        (p) => p.sku.toLowerCase() === code
+                      );
+                      if (exact) {
+                        e.preventDefault();
+                        const avail = ponteStockMap.get(exact.id) ?? 0;
+                        if (avail >= 1) {
+                          addToCart(exact, 1);
+                          pushToast(
+                            'info',
+                            `Scanned ${exact.sku} (+1 ${exact.veg_unit ?? 'unit'})`
+                          );
+                        } else {
+                          pushToast('error', `${exact.name} is out of stock.`);
+                        }
+                        setSearch('');
+                      }
+                    }
+                  }}
+                  placeholder="Search vegetables or scan SKU... (/)"
                   className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-base text-slate-900 outline-none focus:border-slate-400 sm:text-sm"
                 />
               </div>
@@ -952,7 +1005,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                         ) : null}
                       </div>
                     </div>
-                    <div className="mt-3 grid grid-cols-2 gap-2">
+                    <div className="mt-3 grid grid-cols-3 gap-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -962,6 +1015,14 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                         className="min-h-10 rounded-lg border border-slate-200 bg-white font-medium text-slate-800"
                       >
                         + Restock
+                      </button>
+                      <button
+                        type="button"
+                        disabled={avail <= 0}
+                        onClick={() => void handleAfternoonMarkdown(p)}
+                        className="min-h-10 rounded-lg border border-amber-200 bg-amber-50/70 font-medium text-amber-800 disabled:opacity-40"
+                      >
+                        -20% Sale
                       </button>
                       <button
                         type="button"
@@ -1046,6 +1107,15 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                               className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:border-slate-400 hover:text-slate-950"
                             >
                               + Restock
+                            </button>
+                            <button
+                              type="button"
+                              disabled={avail <= 0}
+                              onClick={() => void handleAfternoonMarkdown(p)}
+                              className="min-h-9 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-40"
+                              title="Apply 20% afternoon clearance markdown"
+                            >
+                              -20% Clearance
                             </button>
                             <button
                               type="button"

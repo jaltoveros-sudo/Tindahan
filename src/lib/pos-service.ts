@@ -1,19 +1,60 @@
 import { createClient } from '@/lib/supabase/client';
 import { createDemoSeedSnapshot } from '@/lib/demo-seed';
 import { round2, round3 } from '@/lib/format';
-import type {
-  CheckoutInput,
-  NewProductInput,
-  PaymentMethod,
-  PosSnapshot,
-  Product,
-  Sale,
-  SaleItem,
-  StaffProfile,
-  UserRole,
+import {
+  CASHIER_MAX_DISCOUNT_RATIO,
+  type BodegaAuditInput,
+  type CheckoutInput,
+  type CreditPayment,
+  type NewProductInput,
+  type PaymentMethod,
+  type PosSnapshot,
+  type PriceChangeAudit,
+  type Product,
+  type Sale,
+  type SaleItem,
+  type SaveShiftClosingInput,
+  type ShiftClosing,
+  type StaffProfile,
+  type UserRole,
 } from '@/types/pos';
 
 const DEMO_STORAGE_KEY = 'agripos_unified_snapshot_v1';
+
+export function generateClientTxId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function normalizeSnapshot(raw: Partial<PosSnapshot>): PosSnapshot {
+  const base = createDemoSeedSnapshot();
+  return {
+    products: raw.products ?? base.products,
+    balances: raw.balances ?? base.balances,
+    transfers: raw.transfers ?? base.transfers,
+    movements: raw.movements ?? base.movements,
+    staff: raw.staff ?? base.staff,
+    sales: (raw.sales ?? base.sales).map((s) => ({
+      ...s,
+      amount_paid:
+        typeof s.amount_paid === 'number'
+          ? s.amount_paid
+          : s.payment_status === 'paid'
+            ? s.total
+            : 0,
+      is_voided: Boolean(s.is_voided),
+    })),
+    creditPayments: raw.creditPayments ?? [],
+    shiftClosings: raw.shiftClosings ?? [],
+    priceAudits: raw.priceAudits ?? [],
+  };
+}
 
 function nextId(items: Array<{ id: number }>): number {
   return items.reduce((max, item) => (item.id > max ? item.id : max), 0) + 1;
@@ -40,7 +81,7 @@ export function loadDemoSnapshot(): PosSnapshot {
       window.localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(seed));
       return seed;
     }
-    return JSON.parse(raw) as PosSnapshot;
+    return normalizeSnapshot(JSON.parse(raw) as Partial<PosSnapshot>);
   } catch {
     return createDemoSeedSnapshot();
   }
@@ -379,6 +420,16 @@ export function demoAdjustPonteStock(
   if (actor.role !== 'owner' && actor.role !== 'ponte_cashier') {
     throw new Error('Only Owner or Ponte Cashier can update Ponte vegetable stock.');
   }
+  if (movementType === 'adjustment' && actor.role !== 'owner') {
+    throw new Error('Only Owner can perform manual stock adjustments.');
+  }
+  if (qtyDelta === 0) throw new Error('Quantity change cannot be 0.');
+  if (movementType === 'supplier_in' && qtyDelta <= 0) {
+    throw new Error('Delivery quantity must be greater than 0.');
+  }
+  if (movementType === 'spoilage' && qtyDelta >= 0) {
+    throw new Error('Spoilage quantity must be negative.');
+  }
   const product = snapshot.products.find(
     (p) => p.id === productId && p.product_line === 'vegetables'
   );
@@ -458,6 +509,19 @@ export function demoCompletePosSale(
     throw new Error('Unauthorized for Ponte Vegetables POS.');
   }
   if (input.items.length === 0) throw new Error('Cart is empty.');
+  if (input.payment_method === 'credit' && !input.customer_name?.trim()) {
+    throw new Error('Customer name is required for Credit / Utang sales.');
+  }
+
+  // Idempotency guard on client_tx_id
+  if (input.client_tx_id) {
+    const existing = snapshot.sales.find(
+      (s) => s.client_tx_id === input.client_tx_id
+    );
+    if (existing) {
+      return { snapshot, sale: existing, autoOpenedNotes: [] };
+    }
+  }
 
   const now = new Date().toISOString();
   const receiptNo = makeCode(input.branch_code === 'panay' ? 'PNY' : 'PNT');
@@ -481,6 +545,12 @@ export function demoCompletePosSale(
       throw new Error(`Product #${item.product_id} is unavailable.`);
     }
     if (item.qty <= 0) throw new Error('Quantity must be greater than 0.');
+    if (
+      (item.sale_unit === 'sack' || item.sale_unit === 'half_sack') &&
+      !Number.isInteger(item.qty)
+    ) {
+      throw new Error('Whole numbers are required for sack and half-sack sales.');
+    }
 
     const balIdx = balances.findIndex(
       (b) => b.branch_code === input.branch_code && b.product_id === prod.id
@@ -639,14 +709,34 @@ export function demoCompletePosSale(
     });
   }
 
-  const discount = Math.max(0, round2(input.discount || 0));
+  const rawDiscount = Math.max(0, round2(input.discount || 0));
+  const discount = Math.min(rawDiscount, subtotal);
+  if (
+    actor.role !== 'owner' &&
+    subtotal > 0 &&
+    discount > round2(subtotal * CASHIER_MAX_DISCOUNT_RATIO)
+  ) {
+    throw new Error(
+      `Cashier discounts cannot exceed 10% of subtotal (max ₱${round2(
+        subtotal * CASHIER_MAX_DISCOUNT_RATIO
+      ).toFixed(2)}).`
+    );
+  }
   const total = Math.max(0, round2(subtotal - discount));
   const finalProfit = round2(totalProfit - discount);
   const paymentStatus = input.payment_method === 'credit' ? 'unpaid' : 'paid';
+  if (
+    input.payment_method === 'cash' &&
+    round2(input.amount_tendered || 0) < total
+  ) {
+    throw new Error(`Insufficient cash received (need ₱${total.toFixed(2)}).`);
+  }
   const amountTendered =
     input.payment_method === 'credit'
       ? 0
-      : Math.max(total, round2(input.amount_tendered || total));
+      : input.payment_method === 'gcash'
+        ? total
+        : round2(input.amount_tendered);
   const changeAmount =
     input.payment_method === 'cash'
       ? Math.max(0, round2(amountTendered - total))
@@ -666,6 +756,9 @@ export function demoCompletePosSale(
     total_profit: finalProfit,
     amount_tendered: amountTendered,
     change_amount: changeAmount,
+    amount_paid: paymentStatus === 'paid' ? total : 0,
+    is_voided: false,
+    client_tx_id: input.client_tx_id ?? null,
     notes: input.notes?.trim() || null,
     created_at: now,
     paid_at: paymentStatus === 'paid' ? now : null,
@@ -684,15 +777,21 @@ export function demoCompletePosSale(
   };
 }
 
-export function demoSettleCreditSale(
+export function demoRecordCreditPayment(
   snapshot: PosSnapshot,
   actor: StaffProfile,
   saleId: number,
-  method: Exclude<PaymentMethod, 'credit'>
+  amount: number,
+  method: Exclude<PaymentMethod, 'credit'>,
+  notes = ''
 ): PosSnapshot {
   const idx = snapshot.sales.findIndex((s) => s.id === saleId);
   if (idx < 0) throw new Error('Sale record not found.');
   const sale = snapshot.sales[idx];
+  if (sale.is_voided) throw new Error('Cannot collect payment on a voided receipt.');
+  if (sale.payment_status !== 'unpaid') {
+    throw new Error('This receipt is already fully paid.');
+  }
   if (
     actor.role !== 'owner' &&
     !(actor.role === 'panay_cashier' && sale.branch_code === 'panay') &&
@@ -701,16 +800,418 @@ export function demoSettleCreditSale(
     throw new Error('Unauthorized to settle this credit sale.');
   }
 
+  const remaining = round2(sale.total - (sale.amount_paid ?? 0));
+  const pay = round2(amount);
+  if (pay <= 0 || pay > remaining) {
+    throw new Error(`Payment must be between ₱0.01 and ₱${remaining.toFixed(2)}.`);
+  }
+
+  const now = new Date().toISOString();
+  const nextPaid = round2((sale.amount_paid ?? 0) + pay);
+  const fullyPaid = nextPaid >= sale.total;
+
+  const paymentRow: CreditPayment = {
+    id: nextId(snapshot.creditPayments),
+    sale_id: sale.id,
+    branch_code: sale.branch_code,
+    amount: pay,
+    payment_method: method,
+    notes: notes.trim() || null,
+    received_by_name: actor.full_name,
+    created_at: now,
+  };
+
   const sales = [...snapshot.sales];
   sales[idx] = {
     ...sale,
-    payment_status: 'paid',
-    payment_method: method,
-    amount_tendered: sale.total,
-    paid_at: new Date().toISOString(),
+    amount_paid: Math.min(nextPaid, sale.total),
+    payment_status: fullyPaid ? 'paid' : 'unpaid',
+    payment_method: fullyPaid ? method : sale.payment_method,
+    amount_tendered: fullyPaid ? sale.total : sale.amount_tendered,
+    paid_at: fullyPaid ? now : sale.paid_at,
   };
 
-  return { ...snapshot, sales };
+  return {
+    ...snapshot,
+    sales,
+    creditPayments: [paymentRow, ...snapshot.creditPayments],
+  };
+}
+
+export function demoSettleCreditSale(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  saleId: number,
+  method: Exclude<PaymentMethod, 'credit'>
+): PosSnapshot {
+  const sale = snapshot.sales.find((s) => s.id === saleId);
+  if (!sale) throw new Error('Sale record not found.');
+  const remaining = round2(sale.total - (sale.amount_paid ?? 0));
+  return demoRecordCreditPayment(
+    snapshot,
+    actor,
+    saleId,
+    remaining,
+    method,
+    'Full balance settled'
+  );
+}
+
+export function demoVoidPosSale(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  saleId: number,
+  reason: string
+): PosSnapshot {
+  if (actor.role !== 'owner') {
+    throw new Error('Only Owner can void completed receipts.');
+  }
+  const cleanReason = reason.trim();
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a clear void reason (at least 3 characters).');
+  }
+  const idx = snapshot.sales.findIndex((s) => s.id === saleId);
+  if (idx < 0) throw new Error('Receipt not found.');
+  const sale = snapshot.sales[idx];
+  if (sale.is_voided) throw new Error(`Receipt ${sale.receipt_no} is already voided.`);
+
+  const now = new Date().toISOString();
+  const balances = snapshot.balances.map((b) => ({ ...b }));
+  const movements = [...snapshot.movements];
+  let movId = nextId(movements);
+
+  for (const item of sale.items) {
+    const balIdx = balances.findIndex(
+      (b) => b.branch_code === sale.branch_code && b.product_id === item.product_id
+    );
+    if (balIdx < 0) continue;
+    const bal = balances[balIdx];
+
+    if (sale.branch_code === 'panay') {
+      if (item.sale_unit === 'sack') {
+        bal.whole_sacks = round3(bal.whole_sacks + item.qty);
+        bal.updated_at = now;
+        movements.unshift({
+          id: movId++,
+          branch_code: 'panay',
+          product_id: item.product_id,
+          movement_type: 'void_return',
+          sacks_delta: round3(item.qty),
+          kg_delta: 0,
+          unit_delta: 0,
+          reference_no: sale.receipt_no,
+          notes: `Voided receipt: ${cleanReason}`,
+          actor_name: actor.full_name,
+          created_at: now,
+        });
+      } else {
+        bal.loose_kg = round3(bal.loose_kg + item.kg_equivalent);
+        bal.updated_at = now;
+        movements.unshift({
+          id: movId++,
+          branch_code: 'panay',
+          product_id: item.product_id,
+          movement_type: 'void_return',
+          sacks_delta: 0,
+          kg_delta: round3(item.kg_equivalent),
+          unit_delta: 0,
+          reference_no: sale.receipt_no,
+          notes: `Voided receipt: ${cleanReason}`,
+          actor_name: actor.full_name,
+          created_at: now,
+        });
+      }
+    } else {
+      bal.unit_qty = round3(bal.unit_qty + item.qty);
+      bal.updated_at = now;
+      movements.unshift({
+        id: movId++,
+        branch_code: 'ponte',
+        product_id: item.product_id,
+        movement_type: 'void_return',
+        sacks_delta: 0,
+        kg_delta: 0,
+        unit_delta: round3(item.qty),
+        reference_no: sale.receipt_no,
+        notes: `Voided receipt: ${cleanReason}`,
+        actor_name: actor.full_name,
+        created_at: now,
+      });
+    }
+  }
+
+  const sales = [...snapshot.sales];
+  sales[idx] = {
+    ...sale,
+    is_voided: true,
+    voided_at: now,
+    voided_by_name: actor.full_name,
+    void_reason: cleanReason,
+  };
+
+  return { ...snapshot, balances, movements, sales };
+}
+
+export function demoCancelFeedTransfer(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  transferId: number,
+  reason = ''
+): PosSnapshot {
+  if (actor.role !== 'owner' && actor.role !== 'bodega_keeper') {
+    throw new Error('Only Owner or Bodega Keeper can cancel transfers.');
+  }
+  const idx = snapshot.transfers.findIndex((t) => t.id === transferId);
+  if (idx < 0) throw new Error('Transfer not found.');
+  const trf = snapshot.transfers[idx];
+  if (trf.status !== 'in_transit') {
+    throw new Error(`Only in-transit transfers can be cancelled (status: ${trf.status}).`);
+  }
+
+  const now = new Date().toISOString();
+  const cleanReason = reason.trim() || 'Cancelled in transit — returned to Bodega';
+  const transfers = [...snapshot.transfers];
+  transfers[idx] = {
+    ...trf,
+    status: 'cancelled',
+    notes: [trf.notes, `Cancelled: ${cleanReason}`].filter(Boolean).join(' • '),
+  };
+
+  const balances = snapshot.balances.map((b) => ({ ...b }));
+  const bIdx = balances.findIndex(
+    (b) => b.branch_code === 'bodega' && b.product_id === trf.product_id
+  );
+  if (bIdx >= 0) {
+    balances[bIdx].whole_sacks = round3(balances[bIdx].whole_sacks + trf.sacks_qty);
+    balances[bIdx].updated_at = now;
+  }
+
+  const movement = {
+    id: nextId(snapshot.movements),
+    branch_code: 'bodega' as const,
+    product_id: trf.product_id,
+    movement_type: 'adjustment' as const,
+    sacks_delta: round3(trf.sacks_qty),
+    kg_delta: 0,
+    unit_delta: 0,
+    reference_no: trf.transfer_no,
+    notes: `Cancelled transfer returned: ${cleanReason}`,
+    actor_name: actor.full_name,
+    created_at: now,
+  };
+
+  return {
+    ...snapshot,
+    balances,
+    transfers,
+    movements: [movement, ...snapshot.movements],
+  };
+}
+
+export function demoRecordBodegaAudit(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  input: BodegaAuditInput
+): PosSnapshot {
+  if (actor.role !== 'owner' && actor.role !== 'bodega_keeper') {
+    throw new Error('Only Owner or Bodega Keeper can audit Bodega stock.');
+  }
+  const prod = snapshot.products.find(
+    (p) => p.id === input.product_id && p.product_line === 'feeds'
+  );
+  if (!prod || !prod.kg_per_sack) throw new Error('Feed product not found.');
+
+  const now = new Date().toISOString();
+  const balances = snapshot.balances.map((b) => ({ ...b }));
+  const movements = [...snapshot.movements];
+  let movId = nextId(movements);
+
+  let bIdx = balances.findIndex(
+    (b) => b.branch_code === 'bodega' && b.product_id === prod.id
+  );
+  if (bIdx < 0) {
+    balances.push({
+      id: nextId(balances),
+      branch_code: 'bodega',
+      product_id: prod.id,
+      whole_sacks: 0,
+      loose_kg: 0,
+      unit_qty: 0,
+      updated_at: now,
+    });
+    bIdx = balances.length - 1;
+  }
+
+  if (input.action === 'cycle_count') {
+    const actual = Number(input.actual_sacks);
+    if (!Number.isFinite(actual) || actual < 0) {
+      throw new Error('Actual sack count must be 0 or greater.');
+    }
+    const prev = balances[bIdx].whole_sacks;
+    const delta = round3(actual - prev);
+    balances[bIdx].whole_sacks = round3(actual);
+    balances[bIdx].updated_at = now;
+
+    movements.unshift({
+      id: movId++,
+      branch_code: 'bodega',
+      product_id: prod.id,
+      movement_type: 'cycle_count',
+      sacks_delta: delta,
+      kg_delta: 0,
+      unit_delta: 0,
+      reference_no: makeCode('CNT'),
+      notes: [
+        `Physical count: ${actual} (was ${prev})`,
+        input.notes?.trim() || '',
+      ]
+        .filter(Boolean)
+        .join(' — '),
+      actor_name: actor.full_name,
+      created_at: now,
+    });
+    return { ...snapshot, balances, movements };
+  }
+
+  const damaged = Math.floor(Number(input.damaged_sacks || 0));
+  if (damaged <= 0) throw new Error('Damaged sacks must be at least 1.');
+  if (balances[bIdx].whole_sacks < damaged) {
+    throw new Error(`Insufficient Bodega stock (available: ${balances[bIdx].whole_sacks} sacks).`);
+  }
+  const expectedKg = damaged * prod.kg_per_sack;
+  const salvaged = Math.min(
+    Math.max(0, round3(Number(input.salvaged_kg || 0))),
+    expectedKg
+  );
+  const lossKg = round3(expectedKg - salvaged);
+  const ref = makeCode('DMG');
+
+  balances[bIdx].whole_sacks = round3(balances[bIdx].whole_sacks - damaged);
+  balances[bIdx].updated_at = now;
+
+  movements.unshift({
+    id: movId++,
+    branch_code: 'bodega',
+    product_id: prod.id,
+    movement_type: 'damaged_sack',
+    sacks_delta: -damaged,
+    kg_delta: -lossKg,
+    unit_delta: 0,
+    reference_no: ref,
+    notes: [
+      `Torn sack(s): ${damaged} · Salvaged ${salvaged} kg to Panay · Loss ${lossKg} kg`,
+      input.notes?.trim() || '',
+    ]
+      .filter(Boolean)
+      .join(' — '),
+    actor_name: actor.full_name,
+    created_at: now,
+  });
+
+  if (salvaged > 0) {
+    const pIdx = balances.findIndex(
+      (b) => b.branch_code === 'panay' && b.product_id === prod.id
+    );
+    if (pIdx >= 0) {
+      balances[pIdx].loose_kg = round3(balances[pIdx].loose_kg + salvaged);
+      balances[pIdx].updated_at = now;
+    } else {
+      balances.push({
+        id: nextId(balances),
+        branch_code: 'panay',
+        product_id: prod.id,
+        whole_sacks: 0,
+        loose_kg: salvaged,
+        unit_qty: 0,
+        updated_at: now,
+      });
+    }
+    movements.unshift({
+      id: movId++,
+      branch_code: 'panay',
+      product_id: prod.id,
+      movement_type: 'damaged_sack',
+      sacks_delta: 0,
+      kg_delta: salvaged,
+      unit_delta: 0,
+      reference_no: ref,
+      notes: `Salvaged ${salvaged} kg loose feed from damaged Bodega sack(s)`,
+      actor_name: actor.full_name,
+      created_at: now,
+    });
+  }
+
+  return { ...snapshot, balances, movements };
+}
+
+export function demoSaveShiftClosing(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  input: SaveShiftClosingInput
+): PosSnapshot {
+  const variance = round2(input.counted_cash - input.expected_cash);
+  const row: ShiftClosing = {
+    id: nextId(snapshot.shiftClosings),
+    branch_code: input.branch_code,
+    closed_by_name: actor.full_name,
+    opening_float: round2(input.opening_float),
+    cash_sales: round2(input.cash_sales),
+    gcash_sales: round2(input.gcash_sales),
+    credit_issued: round2(input.credit_issued),
+    utang_collected_cash: round2(input.utang_collected_cash),
+    expected_cash: round2(input.expected_cash),
+    counted_cash: round2(input.counted_cash),
+    variance,
+    denominations: input.denominations,
+    notes: input.notes?.trim() || null,
+    created_at: new Date().toISOString(),
+  };
+  return {
+    ...snapshot,
+    shiftClosings: [row, ...snapshot.shiftClosings],
+  };
+}
+
+export function demoUpdatePontePrice(
+  snapshot: PosSnapshot,
+  actor: StaffProfile,
+  productId: number,
+  newPrice: number,
+  reason = 'Daily market price update'
+): PosSnapshot {
+  if (actor.role !== 'owner' && actor.role !== 'ponte_cashier') {
+    throw new Error('Unauthorized to update vegetable price.');
+  }
+  const rounded = round2(newPrice);
+  if (!Number.isFinite(rounded) || rounded <= 0) {
+    throw new Error('Price must be greater than zero.');
+  }
+  const idx = snapshot.products.findIndex(
+    (p) => p.id === productId && p.product_line === 'vegetables'
+  );
+  if (idx < 0) throw new Error('Vegetable product not found.');
+  const target = snapshot.products[idx];
+
+  const products = [...snapshot.products];
+  products[idx] = { ...target, unit_price: rounded };
+
+  const audit: PriceChangeAudit = {
+    id: nextId(snapshot.priceAudits),
+    product_id: target.id,
+    product_name: target.name,
+    field_name: 'unit_price',
+    old_price: target.unit_price,
+    new_price: rounded,
+    reason: reason.trim() || 'Daily market price update',
+    changed_by_name: actor.full_name,
+    created_at: new Date().toISOString(),
+  };
+
+  return {
+    ...snapshot,
+    products,
+    priceAudits: [audit, ...snapshot.priceAudits],
+  };
 }
 
 export function demoCreateProduct(
@@ -842,6 +1343,20 @@ export function demoUpdateStaffRole(
   if (actor.role !== 'owner') {
     throw new Error('Only Owner can manage staff roles.');
   }
+  const target = snapshot.staff.find((s) => s.id === staffId);
+  if (
+    target &&
+    target.role === 'owner' &&
+    target.is_active &&
+    (role !== 'owner' || !isActive)
+  ) {
+    const otherOwners = snapshot.staff.filter(
+      (s) => s.id !== staffId && s.role === 'owner' && s.is_active
+    );
+    if (otherOwners.length === 0) {
+      throw new Error('Cannot deactivate or demote the last active Owner account.');
+    }
+  }
   const branch_code: StaffProfile['branch_code'] =
     role === 'panay_cashier'
       ? 'panay'
@@ -859,61 +1374,180 @@ export function demoUpdateStaffRole(
 
 // ============================================================================
 // Live Supabase Cloud Service (Tables + Atomic RPCs + Realtime)
+// Backward-compatible with both Migration 001 and Migration 002 schemas.
 // ============================================================================
 
-export async function fetchSupabaseSnapshot(): Promise<PosSnapshot> {
+const PRODUCT_PUBLIC_COLS =
+  'id, sku, name, product_line, category, brand, kg_per_sack, sack_price, half_sack_price, kilo_price, veg_unit, unit_price, low_stock_threshold, is_active';
+
+const SALE_ITEM_PUBLIC_COLS =
+  'id, sale_id, product_id, product_name, sale_unit, qty, kg_equivalent, unit_price, line_total';
+
+const SALE_PUBLIC_COLS_V2 = `id, receipt_no, branch_code, cashier_name, customer_name, payment_method, payment_status, subtotal, discount, total, amount_tendered, change_amount, amount_paid, is_voided, voided_at, voided_by_name, void_reason, client_tx_id, notes, created_at, paid_at, items:sale_items(${SALE_ITEM_PUBLIC_COLS})`;
+
+const SALE_PUBLIC_COLS_V1 = `id, receipt_no, branch_code, cashier_name, customer_name, payment_method, payment_status, subtotal, discount, total, amount_tendered, change_amount, notes, created_at, paid_at, items:sale_items(${SALE_ITEM_PUBLIC_COLS})`;
+
+function isMigrationMissingError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const code = err.code ?? '';
+  const msg = (err.message ?? '').toLowerCase();
+  return (
+    code === 'PGRST202' ||
+    code === 'PGRST205' ||
+    code === '42883' ||
+    code === '42P01' ||
+    code === '42703' ||
+    msg.includes('could not find the function') ||
+    msg.includes('could not find the table') ||
+    msg.includes('does not exist')
+  );
+}
+
+export async function fetchSupabaseSnapshot(isOwner = false): Promise<PosSnapshot> {
   const supabase = createClient();
 
-  const [productsRes, balancesRes, transfersRes, movementsRes, salesRes, staffRes] =
-    await Promise.all([
-      supabase.from('products').select('*').order('id', { ascending: true }),
-      supabase.from('inventory_balances').select('*').order('id', { ascending: true }),
-      supabase
-        .from('stock_transfers')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(100),
-      supabase
-        .from('inventory_movements')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(200),
-      supabase
-        .from('sales')
-        .select('*, items:sale_items(*)')
-        .order('created_at', { ascending: false })
-        .limit(120),
-      supabase.from('profiles').select('*').order('created_at', { ascending: true }),
-    ]);
+  const [
+    productsRes,
+    balancesRes,
+    transfersRes,
+    movementsRes,
+    salesResInitial,
+    staffRes,
+    creditPaymentsRes,
+    shiftClosingsRes,
+    priceAuditsRes,
+  ] = await Promise.all([
+    supabase
+      .from('products')
+      .select(PRODUCT_PUBLIC_COLS)
+      .order('id', { ascending: true }),
+    supabase.from('inventory_balances').select('*').order('id', { ascending: true }),
+    supabase
+      .from('stock_transfers')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(120),
+    supabase
+      .from('inventory_movements')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(250),
+    supabase
+      .from('sales')
+      .select(SALE_PUBLIC_COLS_V2)
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabase.from('profiles').select('*').order('created_at', { ascending: true }),
+    supabase
+      .from('credit_payments')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(200),
+    supabase
+      .from('shift_closings')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(60),
+    supabase
+      .from('price_change_audit')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100),
+  ]);
+
+  let salesData = salesResInitial.data as Record<string, unknown>[] | null;
+  let salesError = salesResInitial.error;
+
+  // Fallback smoothly if Migration 002 columns are not yet applied in Supabase
+  if (salesError && isMigrationMissingError(salesError)) {
+    const fallbackSales = await supabase
+      .from('sales')
+      .select(SALE_PUBLIC_COLS_V1)
+      .order('created_at', { ascending: false })
+      .limit(200);
+    salesData = fallbackSales.data as Record<string, unknown>[] | null;
+    salesError = fallbackSales.error;
+  }
 
   if (productsRes.error) throw new Error(productsRes.error.message);
   if (balancesRes.error) throw new Error(balancesRes.error.message);
   if (transfersRes.error) throw new Error(transfersRes.error.message);
   if (movementsRes.error) throw new Error(movementsRes.error.message);
-  if (salesRes.error) throw new Error(salesRes.error.message);
+  if (salesError) throw new Error(salesError.message);
 
-  // Convert Postgres numeric strings cleanly to JS numbers
+  // Fetch owner-only cost & profit financials cleanly via secured RPC (with V1 fallback)
+  let productCosts: Record<
+    string,
+    { cost_per_sack?: number | null; cost_per_unit?: number | null }
+  > = {};
+  let saleProfits: Record<string, number> = {};
+  let itemFinancials: Record<
+    string,
+    { unit_cost?: number; line_profit?: number }
+  > = {};
+
+  if (isOwner) {
+    const finRes = await supabase.rpc('get_owner_financials');
+    if (!finRes.error && finRes.data) {
+      const payload = finRes.data as {
+        product_costs?: typeof productCosts;
+        sale_profits?: typeof saleProfits;
+        item_financials?: typeof itemFinancials;
+      };
+      productCosts = payload.product_costs ?? {};
+      saleProfits = payload.sale_profits ?? {};
+      itemFinancials = payload.item_financials ?? {};
+    } else if (isMigrationMissingError(finRes.error)) {
+      const [pCostRes, sProfitRes] = await Promise.all([
+        supabase.from('products').select('id, cost_per_sack, cost_per_unit'),
+        supabase
+          .from('sales')
+          .select('id, total_profit, items:sale_items(id, unit_cost, line_profit)')
+          .order('created_at', { ascending: false })
+          .limit(200),
+      ]);
+      for (const row of (pCostRes.data ?? []) as Record<string, unknown>[]) {
+        productCosts[String(row.id)] = {
+          cost_per_sack: row.cost_per_sack == null ? null : Number(row.cost_per_sack),
+          cost_per_unit: row.cost_per_unit == null ? null : Number(row.cost_per_unit),
+        };
+      }
+      for (const row of (sProfitRes.data ?? []) as Record<string, unknown>[]) {
+        saleProfits[String(row.id)] = Number(row.total_profit ?? 0);
+        for (const it of (row.items as Record<string, unknown>[] | undefined) ?? []) {
+          itemFinancials[String(it.id)] = {
+            unit_cost: Number(it.unit_cost ?? 0),
+            line_profit: Number(it.line_profit ?? 0),
+          };
+        }
+      }
+    }
+  }
+
   const num = (v: unknown): number => (v == null ? 0 : Number(v));
   const optNum = (v: unknown): number | null => (v == null ? null : Number(v));
 
-  const products: Product[] = (productsRes.data ?? []).map((p: Record<string, unknown>) => ({
-    id: Number(p.id),
-    sku: String(p.sku),
-    name: String(p.name),
-    product_line: p.product_line as Product['product_line'],
-    category: String(p.category),
-    brand: (p.brand as string | null) ?? null,
-    kg_per_sack: optNum(p.kg_per_sack),
-    sack_price: optNum(p.sack_price),
-    half_sack_price: optNum(p.half_sack_price),
-    kilo_price: optNum(p.kilo_price),
-    cost_per_sack: optNum(p.cost_per_sack),
-    veg_unit: (p.veg_unit as Product['veg_unit']) ?? null,
-    unit_price: optNum(p.unit_price),
-    cost_per_unit: optNum(p.cost_per_unit),
-    low_stock_threshold: num(p.low_stock_threshold),
-    is_active: Boolean(p.is_active),
-  }));
+  const products: Product[] = (productsRes.data ?? []).map((p: Record<string, unknown>) => {
+    const costs = productCosts[String(p.id)];
+    return {
+      id: Number(p.id),
+      sku: String(p.sku),
+      name: String(p.name),
+      product_line: p.product_line as Product['product_line'],
+      category: String(p.category),
+      brand: (p.brand as string | null) ?? null,
+      kg_per_sack: optNum(p.kg_per_sack),
+      sack_price: optNum(p.sack_price),
+      half_sack_price: optNum(p.half_sack_price),
+      kilo_price: optNum(p.kilo_price),
+      cost_per_sack: costs ? optNum(costs.cost_per_sack) : null,
+      veg_unit: (p.veg_unit as Product['veg_unit']) ?? null,
+      unit_price: optNum(p.unit_price),
+      cost_per_unit: costs ? optNum(costs.cost_per_unit) : null,
+      low_stock_threshold: num(p.low_stock_threshold),
+      is_active: Boolean(p.is_active),
+    };
+  });
 
   const balances = (balancesRes.data ?? []).map((b: Record<string, unknown>) => ({
     id: Number(b.id),
@@ -954,37 +1588,53 @@ export async function fetchSupabaseSnapshot(): Promise<PosSnapshot> {
     created_at: String(m.created_at),
   }));
 
-  const sales: Sale[] = (salesRes.data ?? []).map((s: Record<string, unknown>) => ({
-    id: Number(s.id),
-    receipt_no: String(s.receipt_no),
-    branch_code: s.branch_code as Sale['branch_code'],
-    cashier_name: String(s.cashier_name ?? 'Cashier'),
-    customer_name: (s.customer_name as string | null) ?? null,
-    payment_method: s.payment_method as PaymentMethod,
-    payment_status: s.payment_status as Sale['payment_status'],
-    subtotal: num(s.subtotal),
-    discount: num(s.discount),
-    total: num(s.total),
-    total_profit: num(s.total_profit),
-    amount_tendered: num(s.amount_tendered),
-    change_amount: num(s.change_amount),
-    notes: (s.notes as string | null) ?? null,
-    created_at: String(s.created_at),
-    paid_at: (s.paid_at as string | null) ?? null,
-    items: ((s.items as Record<string, unknown>[]) ?? []).map((it) => ({
-      id: Number(it.id),
-      sale_id: Number(it.sale_id),
-      product_id: Number(it.product_id),
-      product_name: String(it.product_name),
-      sale_unit: it.sale_unit as SaleItem['sale_unit'],
-      qty: num(it.qty),
-      kg_equivalent: num(it.kg_equivalent),
-      unit_price: num(it.unit_price),
-      unit_cost: num(it.unit_cost),
-      line_total: num(it.line_total),
-      line_profit: num(it.line_profit),
-    })),
-  }));
+  const sales: Sale[] = (salesData ?? []).map((s: Record<string, unknown>) => {
+    const id = Number(s.id);
+    const total = num(s.total);
+    const status = s.payment_status as Sale['payment_status'];
+    const amountPaid =
+      s.amount_paid != null ? num(s.amount_paid) : status === 'paid' ? total : 0;
+    return {
+      id,
+      receipt_no: String(s.receipt_no),
+      branch_code: s.branch_code as Sale['branch_code'],
+      cashier_name: String(s.cashier_name ?? 'Cashier'),
+      customer_name: (s.customer_name as string | null) ?? null,
+      payment_method: s.payment_method as PaymentMethod,
+      payment_status: status,
+      subtotal: num(s.subtotal),
+      discount: num(s.discount),
+      total,
+      total_profit: isOwner ? num(saleProfits[String(id)]) : 0,
+      amount_tendered: num(s.amount_tendered),
+      change_amount: num(s.change_amount),
+      amount_paid: amountPaid,
+      is_voided: Boolean(s.is_voided),
+      voided_at: (s.voided_at as string | null) ?? null,
+      voided_by_name: (s.voided_by_name as string | null) ?? null,
+      void_reason: (s.void_reason as string | null) ?? null,
+      client_tx_id: (s.client_tx_id as string | null) ?? null,
+      notes: (s.notes as string | null) ?? null,
+      created_at: String(s.created_at),
+      paid_at: (s.paid_at as string | null) ?? null,
+      items: ((s.items as Record<string, unknown>[]) ?? []).map((it) => {
+        const itFin = itemFinancials[String(it.id)];
+        return {
+          id: Number(it.id),
+          sale_id: Number(it.sale_id),
+          product_id: Number(it.product_id),
+          product_name: String(it.product_name),
+          sale_unit: it.sale_unit as SaleItem['sale_unit'],
+          qty: num(it.qty),
+          kg_equivalent: num(it.kg_equivalent),
+          unit_price: num(it.unit_price),
+          unit_cost: isOwner ? num(itFin?.unit_cost) : 0,
+          line_total: num(it.line_total),
+          line_profit: isOwner ? num(itFin?.line_profit) : 0,
+        };
+      }),
+    };
+  });
 
   const staff: StaffProfile[] = (staffRes.data ?? []).map(
     (p: Record<string, unknown>) => ({
@@ -997,7 +1647,67 @@ export async function fetchSupabaseSnapshot(): Promise<PosSnapshot> {
     })
   );
 
-  return { products, balances, transfers, movements, sales, staff };
+  const creditPayments: CreditPayment[] =
+    creditPaymentsRes.error && isMigrationMissingError(creditPaymentsRes.error)
+      ? []
+      : (creditPaymentsRes.data ?? []).map((cp: Record<string, unknown>) => ({
+          id: Number(cp.id),
+          sale_id: Number(cp.sale_id),
+          branch_code: cp.branch_code as CreditPayment['branch_code'],
+          amount: num(cp.amount),
+          payment_method: cp.payment_method as CreditPayment['payment_method'],
+          notes: (cp.notes as string | null) ?? null,
+          received_by_name: String(cp.received_by_name ?? 'Staff'),
+          created_at: String(cp.created_at),
+        }));
+
+  const shiftClosings: ShiftClosing[] =
+    shiftClosingsRes.error && isMigrationMissingError(shiftClosingsRes.error)
+      ? []
+      : (shiftClosingsRes.data ?? []).map((sc: Record<string, unknown>) => ({
+          id: Number(sc.id),
+          branch_code: sc.branch_code as ShiftClosing['branch_code'],
+          closed_by_name: String(sc.closed_by_name ?? 'Staff'),
+          opening_float: num(sc.opening_float),
+          cash_sales: num(sc.cash_sales),
+          gcash_sales: num(sc.gcash_sales),
+          credit_issued: num(sc.credit_issued),
+          utang_collected_cash: num(sc.utang_collected_cash),
+          expected_cash: num(sc.expected_cash),
+          counted_cash: num(sc.counted_cash),
+          variance: num(sc.variance),
+          denominations:
+            (sc.denominations as Record<string, number | string>) ?? {},
+          notes: (sc.notes as string | null) ?? null,
+          created_at: String(sc.created_at),
+        }));
+
+  const priceAudits: PriceChangeAudit[] =
+    priceAuditsRes.error && isMigrationMissingError(priceAuditsRes.error)
+      ? []
+      : (priceAuditsRes.data ?? []).map((pa: Record<string, unknown>) => ({
+          id: Number(pa.id),
+          product_id: Number(pa.product_id),
+          product_name: String(pa.product_name),
+          field_name: String(pa.field_name),
+          old_price: optNum(pa.old_price),
+          new_price: num(pa.new_price),
+          reason: (pa.reason as string | null) ?? null,
+          changed_by_name: String(pa.changed_by_name ?? 'Staff'),
+          created_at: String(pa.created_at),
+        }));
+
+  return {
+    products,
+    balances,
+    transfers,
+    movements,
+    sales,
+    staff,
+    creditPayments,
+    shiftClosings,
+    priceAudits,
+  };
 }
 
 export async function supabaseReceiveBodegaStock(
@@ -1072,7 +1782,7 @@ export async function supabaseAdjustPonteStock(
 
 export async function supabaseCompletePosSale(input: CheckoutInput): Promise<number> {
   const supabase = createClient();
-  const { data, error } = await supabase.rpc('complete_pos_sale', {
+  const baseArgs = {
     p_branch_code: input.branch_code,
     p_payment_method: input.payment_method,
     p_customer_name: input.customer_name || null,
@@ -1080,9 +1790,19 @@ export async function supabaseCompletePosSale(input: CheckoutInput): Promise<num
     p_amount_tendered: input.amount_tendered || 0,
     p_notes: input.notes || null,
     p_items: input.items,
+  };
+
+  let res = await supabase.rpc('complete_pos_sale', {
+    ...baseArgs,
+    p_client_tx_id: input.client_tx_id ?? null,
   });
-  if (error) throw new Error(error.message);
-  return Number((data as { sale_id?: number })?.sale_id ?? 0);
+
+  if (res.error && isMigrationMissingError(res.error)) {
+    res = await supabase.rpc('complete_pos_sale', baseArgs);
+  }
+
+  if (res.error) throw new Error(res.error.message);
+  return Number((res.data as { sale_id?: number })?.sale_id ?? 0);
 }
 
 export async function supabaseSettleCreditSale(
@@ -1095,6 +1815,125 @@ export async function supabaseSettleCreditSale(
     p_payment_method: method,
   });
   if (error) throw new Error(error.message);
+}
+
+export async function supabaseRecordCreditPayment(
+  saleId: number,
+  amount: number,
+  method: Exclude<PaymentMethod, 'credit'>,
+  notes: string
+) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('record_credit_payment', {
+    p_sale_id: saleId,
+    p_amount: amount,
+    p_payment_method: method,
+    p_notes: notes || null,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      throw new Error(
+        'Run supabase/migrations/002_security_and_pos_pro.sql in Supabase SQL Editor to enable partial Utang payments.'
+      );
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function supabaseVoidPosSale(saleId: number, reason: string) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('void_pos_sale', {
+    p_sale_id: saleId,
+    p_reason: reason,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      throw new Error(
+        'Run supabase/migrations/002_security_and_pos_pro.sql in Supabase SQL Editor to enable Receipt Void & Return.'
+      );
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function supabaseCancelFeedTransfer(transferId: number, reason: string) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('cancel_feed_transfer', {
+    p_transfer_id: transferId,
+    p_reason: reason || null,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      throw new Error(
+        'Run supabase/migrations/002_security_and_pos_pro.sql in Supabase SQL Editor to enable Cancel Transfer.'
+      );
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function supabaseRecordBodegaAudit(input: BodegaAuditInput) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('record_bodega_audit', {
+    p_product_id: input.product_id,
+    p_action: input.action,
+    p_actual_sacks: input.actual_sacks ?? null,
+    p_damaged_sacks: input.damaged_sacks ?? null,
+    p_salvaged_kg: input.salvaged_kg ?? 0,
+    p_notes: input.notes || null,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      throw new Error(
+        'Run supabase/migrations/002_security_and_pos_pro.sql in Supabase SQL Editor to enable Bodega Audits.'
+      );
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function supabaseSaveShiftClosing(input: SaveShiftClosingInput) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('save_shift_closing', {
+    p_branch_code: input.branch_code,
+    p_opening_float: input.opening_float,
+    p_cash_sales: input.cash_sales,
+    p_gcash_sales: input.gcash_sales,
+    p_credit_issued: input.credit_issued,
+    p_utang_collected_cash: input.utang_collected_cash,
+    p_expected_cash: input.expected_cash,
+    p_counted_cash: input.counted_cash,
+    p_denominations: input.denominations,
+    p_notes: input.notes || null,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      throw new Error(
+        'Run supabase/migrations/002_security_and_pos_pro.sql in Supabase SQL Editor to save Z-Readings.'
+      );
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function supabaseUpdatePontePrice(
+  productId: number,
+  newPrice: number,
+  reason = ''
+) {
+  const supabase = createClient();
+  const { error } = await supabase.rpc('update_ponte_price', {
+    p_product_id: productId,
+    p_new_price: newPrice,
+    p_reason: reason || null,
+  });
+  if (error) {
+    if (isMigrationMissingError(error)) {
+      await supabaseUpdateProductPricing(productId, { unit_price: newPrice });
+      return;
+    }
+    throw new Error(error.message);
+  }
 }
 
 export async function supabaseCreateProduct(input: NewProductInput) {

@@ -30,13 +30,14 @@ import {
   round2,
   round3,
 } from '@/lib/format';
-import type {
-  CartItem,
-  PaymentMethod,
-  Product,
-  Sale,
-  SaleUnit,
-  StockTransfer,
+import {
+  CASHIER_MAX_DISCOUNT_RATIO,
+  type CartItem,
+  type PaymentMethod,
+  type Product,
+  type Sale,
+  type SaleUnit,
+  type StockTransfer,
 } from '@/types/pos';
 
 interface PanayFeedsPosProps {
@@ -50,11 +51,13 @@ const PANAY_CART_KEY = 'agripos_cart_panay_v1';
 export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
   const {
     snapshot,
+    user,
     completePosSale,
     openFeedSack,
     receiveFeedTransfer,
     pushToast,
   } = usePos();
+  const isOwner = user?.role === 'owner';
 
   const [subTab, setSubTab] = useState<PanaySubTab>('pos');
   const [search, setSearch] = useState('');
@@ -352,8 +355,11 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
     [cart]
   );
   const rawDiscount = Math.max(0, Number(discount) || 0);
-  const effectiveDiscount = Math.min(subtotal, round2(rawDiscount));
-  const discountExceeded = rawDiscount > subtotal && subtotal > 0;
+  const maxAllowedDiscount = isOwner
+    ? subtotal
+    : round2(subtotal * CASHIER_MAX_DISCOUNT_RATIO);
+  const effectiveDiscount = Math.min(maxAllowedDiscount, round2(rawDiscount));
+  const discountExceeded = rawDiscount > maxAllowedDiscount && subtotal > 0;
   const total = Math.max(0, round2(subtotal - effectiveDiscount));
 
   const parsedTendered =
@@ -670,7 +676,9 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
           </div>
           {discountExceeded ? (
             <p className="text-right text-[10px] font-medium text-amber-700">
-              Discount capped at subtotal ({formatPeso(subtotal)}).
+              {isOwner
+                ? `Discount capped at subtotal (${formatPeso(subtotal)}).`
+                : `Cashier discount capped at 10% (${formatPeso(maxAllowedDiscount)}).`}
             </p>
           ) : null}
           <div className="flex justify-between border-t border-slate-200/70 pt-2.5 text-base font-semibold tabular-nums text-slate-950">
@@ -920,7 +928,33 @@ export function PanayFeedsPos({ onSaleComplete }: PanayFeedsPosProps) {
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search feeds by name, brand, or SKU... (/)"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const code = search.trim().toLowerCase();
+                      if (!code) return;
+                      const exact = feedProducts.find(
+                        (p) => p.sku.toLowerCase() === code
+                      );
+                      if (exact) {
+                        e.preventDefault();
+                        const bal = panayBalanceMap.get(exact.id) ?? {
+                          whole_sacks: 0,
+                          loose_kg: 0,
+                        };
+                        if (bal.whole_sacks >= 1) {
+                          addToCart(exact, 'sack', 1);
+                          pushToast('info', `Scanned ${exact.sku} (+1 sack)`);
+                        } else if (bal.loose_kg >= 1) {
+                          addToCart(exact, 'kg', 1);
+                          pushToast('info', `Scanned ${exact.sku} (+1 kg)`);
+                        } else {
+                          pushToast('error', `${exact.name} is out of stock at Panay.`);
+                        }
+                        setSearch('');
+                      }
+                    }
+                  }}
+                  placeholder="Search or scan feed SKU / barcode... (/)"
                   className="h-10 w-full rounded-xl border border-slate-200/80 bg-white pr-4 pl-10 text-base text-slate-900 outline-none focus:border-slate-400 sm:text-sm"
                 />
               </div>

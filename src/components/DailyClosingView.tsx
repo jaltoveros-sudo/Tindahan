@@ -1,14 +1,20 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, AlertTriangle, Printer, RotateCcw } from 'lucide-react';
+import {
+  CheckCircle2,
+  AlertTriangle,
+  Printer,
+  RotateCcw,
+  Save,
+} from 'lucide-react';
 import { usePos } from '@/components/PosProvider';
 import { formatDateTime, formatPeso, isSameManilaDay, round2 } from '@/lib/format';
 
 const BILL_DENOMS = [1000, 500, 200, 100, 50, 20] as const;
 
 export function DailyClosingView() {
-  const { snapshot, user } = usePos();
+  const { snapshot, user, saveShiftClosing, pushToast } = usePos();
   const isOwner = user?.role === 'owner';
 
   const [branchFilter, setBranchFilter] = useState<'all' | 'panay' | 'ponte'>(
@@ -29,6 +35,7 @@ export function DailyClosingView() {
   });
   const [coinsTotal, setCoinsTotal] = useState('0');
   const [closingNotes, setClosingNotes] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const effectiveBranch = isOwner
     ? branchFilter
@@ -52,9 +59,15 @@ export function DailyClosingView() {
     let grossRevenueToday = 0;
     let estProfitToday = 0;
     let totalTxToday = 0;
+    let voidedCountToday = 0;
 
     for (const s of branchSales) {
       const createdToday = isSameManilaDay(s.created_at);
+      if (s.is_voided) {
+        if (createdToday) voidedCountToday += 1;
+        continue;
+      }
+
       const paidToday = s.paid_at ? isSameManilaDay(s.paid_at) : false;
 
       if (createdToday) {
@@ -73,9 +86,25 @@ export function DailyClosingView() {
           gcashSalesTotal += s.total;
           gcashSalesCount += 1;
         }
-      } else if (paidToday && s.payment_status === 'paid') {
-        if (s.payment_method === 'cash') {
-          priorUtangCollectedCash += s.total;
+      } else if (
+        snapshot.creditPayments.length === 0 &&
+        paidToday &&
+        s.payment_status === 'paid' &&
+        s.payment_method === 'cash'
+      ) {
+        priorUtangCollectedCash += s.total;
+      }
+    }
+
+    // Use authoritative credit_payments ledger for Utang cash collections today
+    if (snapshot.creditPayments.length > 0) {
+      for (const cp of snapshot.creditPayments) {
+        if (
+          cp.payment_method === 'cash' &&
+          isSameManilaDay(cp.created_at) &&
+          (effectiveBranch === 'all' || cp.branch_code === effectiveBranch)
+        ) {
+          priorUtangCollectedCash += cp.amount;
         }
       }
     }
@@ -104,11 +133,18 @@ export function DailyClosingView() {
       grossRevenueToday: round2(grossRevenueToday),
       estProfitToday: round2(estProfitToday),
       totalTxToday,
+      voidedCountToday,
       spoilageCount,
       parsedFloat,
       expectedCashInDrawer,
     };
-  }, [snapshot.sales, snapshot.movements, effectiveBranch, openingFloat]);
+  }, [
+    snapshot.sales,
+    snapshot.creditPayments,
+    snapshot.movements,
+    effectiveBranch,
+    openingFloat,
+  ]);
 
   const actualCashCounted = useMemo(() => {
     const bills = BILL_DENOMS.reduce(
@@ -120,6 +156,14 @@ export function DailyClosingView() {
   }, [billCounts, coinsTotal]);
 
   const variance = round2(actualCashCounted - summary.expectedCashInDrawer);
+
+  const visibleClosings = useMemo(
+    () =>
+      snapshot.shiftClosings.filter((c) =>
+        effectiveBranch === 'all' ? true : c.branch_code === effectiveBranch
+      ),
+    [snapshot.shiftClosings, effectiveBranch]
+  );
 
   function resetCounter() {
     setBillCounts({ 1000: '0', 500: '0', 200: '0', 100: '0', 50: '0', 20: '0' });
@@ -142,6 +186,31 @@ export function DailyClosingView() {
     setCoinsTotal(String(coins));
   }
 
+  async function handleSaveClosing() {
+    setSaving(true);
+    try {
+      await saveShiftClosing({
+        branch_code: effectiveBranch,
+        opening_float: summary.parsedFloat,
+        cash_sales: summary.cashSalesTotal,
+        gcash_sales: summary.gcashSalesTotal,
+        credit_issued: summary.creditIssuedTotal,
+        utang_collected_cash: summary.priorUtangCollectedCash,
+        expected_cash: summary.expectedCashInDrawer,
+        counted_cash: actualCashCounted,
+        denominations: { ...billCounts, coins: coinsTotal },
+        notes: closingNotes,
+      });
+    } catch (err) {
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to save shift closing'
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const branchTitle =
     effectiveBranch === 'all'
       ? 'ALL POS BRANCHES (PANAY + PONTE)'
@@ -158,7 +227,7 @@ export function DailyClosingView() {
             Cash Count &amp; Z-Reading
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Reconcile physical drawer cash against today&apos;s sales and print your closing slip.
+            Reconcile physical drawer cash, save permanent shift audits, and print your closing slip.
           </p>
         </div>
 
@@ -187,6 +256,16 @@ export function DailyClosingView() {
               ))}
             </div>
           ) : null}
+
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => void handleSaveClosing()}
+            className="inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {saving ? 'Saving...' : 'Save Z-Reading'}
+          </button>
 
           <button
             type="button"
@@ -232,12 +311,15 @@ export function DailyClosingView() {
               </p>
             </div>
             <div className="bg-white p-4">
-              <p className="text-[11px] font-medium text-slate-500">Gross Today</p>
+              <p className="text-[11px] font-medium text-slate-500">Net Today</p>
               <p className="mt-1.5 truncate text-base font-semibold tabular-nums text-slate-950 sm:text-lg">
                 {formatPeso(summary.grossRevenueToday)}
               </p>
               <p className="text-[11px] text-slate-400">
-                {summary.totalTxToday} total
+                {summary.totalTxToday} tx
+                {summary.voidedCountToday > 0
+                  ? ` · ${summary.voidedCountToday} void`
+                  : ''}
               </p>
             </div>
           </div>
@@ -393,6 +475,16 @@ export function DailyClosingView() {
                 {formatPeso(variance)}
               </p>
             </div>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSaveClosing()}
+              className="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? 'Saving Shift Audit...' : 'Lock & Save Shift Z-Reading'}
+            </button>
           </div>
         </div>
 
@@ -419,9 +511,15 @@ export function DailyClosingView() {
 
             <div className="space-y-1.5 text-[11px] tabular-nums">
               <div className="flex justify-between">
-                <span>Transactions Today</span>
+                <span>Active Transactions</span>
                 <span className="font-semibold">{summary.totalTxToday}</span>
               </div>
+              {summary.voidedCountToday > 0 ? (
+                <div className="flex justify-between text-rose-700">
+                  <span>Voided Receipts</span>
+                  <span className="font-semibold">{summary.voidedCountToday}</span>
+                </div>
+              ) : null}
               <div className="flex justify-between">
                 <span>Cash Sales ({summary.cashSalesCount})</span>
                 <span className="font-semibold">
@@ -447,7 +545,7 @@ export function DailyClosingView() {
                 </div>
               ) : null}
               <div className="flex justify-between border-t border-dashed border-slate-200 pt-2 text-xs font-bold text-slate-950">
-                <span>GROSS SALES TODAY</span>
+                <span>NET SALES TODAY</span>
                 <span>{formatPeso(summary.grossRevenueToday)}</span>
               </div>
               {isOwner ? (
@@ -514,6 +612,72 @@ export function DailyClosingView() {
             </div>
           </div>
         </div>
+      </div>
+
+      {/* Saved Shift Closing Audit History */}
+      <div className="no-print rounded-xl border border-slate-200/80 bg-white p-5">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Saved Shift Closings (Z-Reading Audit Log)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Permanent record of every drawer count and overage/shortage variance.
+            </p>
+          </div>
+          <span className="text-xs tabular-nums text-slate-400">
+            {visibleClosings.length} record(s)
+          </span>
+        </div>
+
+        {visibleClosings.length === 0 ? (
+          <p className="py-8 text-center text-xs text-slate-400">
+            No saved shift closings yet. Count your drawer above and tap &ldquo;Lock &amp; Save Shift Z-Reading&rdquo;.
+          </p>
+        ) : (
+          <div className="mt-4 divide-y divide-slate-100">
+            {visibleClosings.slice(0, 15).map((c) => {
+              const balanced = Math.abs(c.variance) < 0.01;
+              return (
+                <div
+                  key={c.id}
+                  className="flex flex-col justify-between gap-2 py-3 text-xs sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold capitalize text-slate-900">
+                        {c.branch_code === 'all' ? 'All Branches' : c.branch_code}
+                      </span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-600">{c.closed_by_name}</span>
+                      <span className="text-[11px] text-slate-400">
+                        {formatDateTime(c.created_at)}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] tabular-nums text-slate-500">
+                      Expected {formatPeso(c.expected_cash)} · Counted{' '}
+                      {formatPeso(c.counted_cash)}
+                      {c.notes ? ` · "${c.notes}"` : ''}
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 self-start rounded-full px-2.5 py-0.5 text-[11px] font-semibold tabular-nums sm:self-center ${
+                      balanced
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : c.variance > 0
+                          ? 'bg-amber-50 text-amber-800'
+                          : 'bg-rose-50 text-rose-700'
+                    }`}
+                  >
+                    {balanced
+                      ? 'Balanced (₱0.00)'
+                      : `${c.variance > 0 ? '+' : ''}${formatPeso(c.variance)}`}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

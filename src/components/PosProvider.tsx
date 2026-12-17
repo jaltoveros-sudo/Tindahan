@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { getSupabaseConfig } from '@/lib/supabase/config';
@@ -13,29 +14,42 @@ import { createClient } from '@/lib/supabase/client';
 import { DEMO_STAFF, createDemoSeedSnapshot } from '@/lib/demo-seed';
 import {
   demoAdjustPonteStock,
+  demoCancelFeedTransfer,
   demoCompletePosSale,
   demoCreateProduct,
   demoDispatchFeedTransfer,
   demoOpenFeedSack,
   demoReceiveBodegaStock,
   demoReceiveFeedTransfer,
+  demoRecordBodegaAudit,
+  demoRecordCreditPayment,
+  demoSaveShiftClosing,
   demoSettleCreditSale,
+  demoUpdatePontePrice,
   demoUpdateProductPricing,
   demoUpdateStaffRole,
+  demoVoidPosSale,
   fetchSupabaseSnapshot,
+  generateClientTxId,
   loadDemoSnapshot,
   resetDemoSnapshot,
   saveDemoSnapshot,
   supabaseAdjustPonteStock,
+  supabaseCancelFeedTransfer,
   supabaseCompletePosSale,
   supabaseCreateProduct,
   supabaseDispatchFeedTransfer,
   supabaseOpenFeedSack,
   supabaseReceiveBodegaStock,
   supabaseReceiveFeedTransfer,
+  supabaseRecordBodegaAudit,
+  supabaseRecordCreditPayment,
+  supabaseSaveShiftClosing,
   supabaseSettleCreditSale,
+  supabaseUpdatePontePrice,
   supabaseUpdateProductPricing,
   supabaseUpdateStaffRole,
+  supabaseVoidPosSale,
 } from '@/lib/pos-service';
 import {
   cacheCloudSnapshot,
@@ -44,6 +58,7 @@ import {
   saveOfflineQueue,
 } from '@/lib/offline-queue';
 import type {
+  BodegaAuditInput,
   CheckoutInput,
   NewProductInput,
   PaymentMethod,
@@ -51,6 +66,7 @@ import type {
   Product,
   QueuedOfflineSale,
   Sale,
+  SaveShiftClosingInput,
   StaffProfile,
   UserRole,
 } from '@/types/pos';
@@ -97,6 +113,8 @@ interface PosContextValue {
     notes: string
   ) => Promise<void>;
   receiveFeedTransfer: (transferId: number) => Promise<void>;
+  cancelFeedTransfer: (transferId: number, reason: string) => Promise<void>;
+  recordBodegaAudit: (input: BodegaAuditInput) => Promise<void>;
   openFeedSack: (
     productId: number,
     sacksToOpen: number,
@@ -108,11 +126,24 @@ interface PosContextValue {
     qtyDelta: number,
     notes: string
   ) => Promise<void>;
+  updatePontePrice: (
+    productId: number,
+    newPrice: number,
+    reason?: string
+  ) => Promise<void>;
   completePosSale: (input: CheckoutInput) => Promise<Sale | null>;
+  voidPosSale: (saleId: number, reason: string) => Promise<void>;
   settleCreditSale: (
     saleId: number,
     method: Exclude<PaymentMethod, 'credit'>
   ) => Promise<void>;
+  recordCreditPayment: (
+    saleId: number,
+    amount: number,
+    method: Exclude<PaymentMethod, 'credit'>,
+    notes?: string
+  ) => Promise<void>;
+  saveShiftClosing: (input: SaveShiftClosingInput) => Promise<void>;
   createProduct: (input: NewProductInput) => Promise<void>;
   updateProductPricing: (
     productId: number,
@@ -155,6 +186,8 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     createDemoSeedSnapshot()
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const isOwnerRef = useRef(false);
+  isOwnerRef.current = user?.role === 'owner';
 
   const pushToast = useCallback((kind: ToastMessage['kind'], text: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -168,11 +201,13 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const refreshSupabase = useCallback(async () => {
+  const refreshSupabase = useCallback(async (ownerOverride?: boolean) => {
     if (mode !== 'supabase') return;
     setSyncing(true);
     try {
-      const next = await fetchSupabaseSnapshot();
+      const next = await fetchSupabaseSnapshot(
+        ownerOverride ?? isOwnerRef.current
+      );
       setSnapshot(next);
       cacheCloudSnapshot(next);
     } catch (err) {
@@ -316,16 +351,30 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        if (!profile.is_active) {
+          await supabase.auth.signOut();
+          pushToast(
+            'error',
+            'Account is inactive or awaiting Owner activation.'
+          );
+          setUser(null);
+          setLoading(false);
+          return;
+        }
+
+        const staffRole = profile.role as UserRole;
+        isOwnerRef.current = staffRole === 'owner';
+
         setUser({
           id: String(profile.id),
           email: String(profile.email),
           full_name: String(profile.full_name),
-          role: profile.role as UserRole,
+          role: staffRole,
           branch_code: profile.branch_code ?? null,
           is_active: Boolean(profile.is_active),
         });
 
-        const next = await fetchSupabaseSnapshot();
+        const next = await fetchSupabaseSnapshot(staffRole === 'owner');
         if (active) {
           setSnapshot(next);
         }
@@ -391,6 +440,16 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'products' },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'credit_payments' },
+        scheduleRefresh
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'shift_closings' },
         scheduleRefresh
       )
       .subscribe((status: string) => {
@@ -555,6 +614,41 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     [user, mode, refreshSupabase, commitDemo, pushToast]
   );
 
+  const cancelFeedTransfer = useCallback(
+    async (transferId: number, reason: string) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseCancelFeedTransfer(transferId, reason);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoCancelFeedTransfer(prev, user, transferId, reason)
+        );
+      }
+      pushToast('info', 'Transfer cancelled and sacks returned to Bodega.');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const recordBodegaAudit = useCallback(
+    async (input: BodegaAuditInput) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseRecordBodegaAudit(input);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoRecordBodegaAudit(prev, user, input));
+      }
+      pushToast(
+        'success',
+        input.action === 'cycle_count'
+          ? 'Physical cycle count saved to Bodega audit ledger'
+          : 'Damaged sack & salvaged kilos recorded'
+      );
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
   const openFeedSack = useCallback(
     async (productId: number, sacksToOpen: number, notes: string) => {
       if (!user) throw new Error('Not signed in');
@@ -602,16 +696,38 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     [user, mode, refreshSupabase, commitDemo, pushToast]
   );
 
+  const updatePontePrice = useCallback(
+    async (productId: number, newPrice: number, reason = '') => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseUpdatePontePrice(productId, newPrice, reason);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoUpdatePontePrice(prev, user, productId, newPrice, reason)
+        );
+      }
+      pushToast('success', reason ? `Price updated (${reason})` : 'Vegetable price updated');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
   const completePosSale = useCallback(
     async (input: CheckoutInput): Promise<Sale | null> => {
       if (!user) throw new Error('Not signed in');
+      // Attach stable client_tx_id UUID for idempotent retries & offline queue replay
+      const txInput: CheckoutInput = {
+        ...input,
+        client_tx_id: input.client_tx_id ?? generateClientTxId(),
+      };
+
       if (mode === 'supabase') {
         const currentlyOffline =
           typeof navigator !== 'undefined' && !navigator.onLine;
         if (!currentlyOffline) {
           try {
-            const saleId = await supabaseCompletePosSale(input);
-            const fresh = await fetchSupabaseSnapshot();
+            const saleId = await supabaseCompletePosSale(txInput);
+            const fresh = await fetchSupabaseSnapshot(isOwnerRef.current);
             setSnapshot(fresh);
             cacheCloudSnapshot(fresh);
             const created =
@@ -622,7 +738,6 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
             );
             return created;
           } catch (err) {
-            // Queue locally only on connectivity/fetch failure, rethrow real stock validation errors
             const msg = err instanceof Error ? err.message : '';
             const isNetworkError =
               msg.toLowerCase().includes('fetch') ||
@@ -632,8 +747,8 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        // Offline fallback: apply optimistic local stock update & queue for Supabase sync
-        const optimistic = demoCompletePosSale(snapshot, user, input);
+        // Offline fallback: apply optimistic local stock update & queue for idempotent sync
+        const optimistic = demoCompletePosSale(snapshot, user, txInput);
         const queuedSale: Sale = {
           ...optimistic.sale,
           receipt_no: `OFF-${optimistic.sale.receipt_no}`,
@@ -651,9 +766,9 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         const nextQueue: QueuedOfflineSale[] = [
           ...loadOfflineQueue(),
           {
-            local_id: queuedSale.receipt_no,
+            local_id: txInput.client_tx_id ?? queuedSale.receipt_no,
             queued_at: new Date().toISOString(),
-            input,
+            input: txInput,
             preview_receipt_no: queuedSale.receipt_no,
             preview_total: queuedSale.total,
           },
@@ -662,11 +777,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         setOfflineQueue(nextQueue);
         pushToast(
           'info',
-          `Saved offline (${queuedSale.receipt_no}) — will auto-sync when internet returns.`
+          `Saved offline (${queuedSale.receipt_no}) — will auto-sync safely when internet returns.`
         );
         return queuedSale;
       } else {
-        const result = demoCompletePosSale(snapshot, user, input);
+        const result = demoCompletePosSale(snapshot, user, txInput);
         setSnapshot(result.snapshot);
         saveDemoSnapshot(result.snapshot);
         if (result.autoOpenedNotes.length > 0) {
@@ -679,6 +794,20 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     [user, mode, snapshot, pushToast]
   );
 
+  const voidPosSale = useCallback(
+    async (saleId: number, reason: string) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseVoidPosSale(saleId, reason);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoVoidPosSale(prev, user, saleId, reason));
+      }
+      pushToast('info', 'Receipt voided and stock restored to inventory.');
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
   const settleCreditSale = useCallback(
     async (saleId: number, method: Exclude<PaymentMethod, 'credit'>) => {
       if (!user) throw new Error('Not signed in');
@@ -689,6 +818,41 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         commitDemo((prev) => demoSettleCreditSale(prev, user, saleId, method));
       }
       pushToast('success', `Credit sale settled via ${method.toUpperCase()}`);
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const recordCreditPayment = useCallback(
+    async (
+      saleId: number,
+      amount: number,
+      method: Exclude<PaymentMethod, 'credit'>,
+      notes = ''
+    ) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseRecordCreditPayment(saleId, amount, method, notes);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) =>
+          demoRecordCreditPayment(prev, user, saleId, amount, method, notes)
+        );
+      }
+      pushToast('success', `Recorded Utang payment via ${method.toUpperCase()}`);
+    },
+    [user, mode, refreshSupabase, commitDemo, pushToast]
+  );
+
+  const saveShiftClosing = useCallback(
+    async (input: SaveShiftClosingInput) => {
+      if (!user) throw new Error('Not signed in');
+      if (mode === 'supabase') {
+        await supabaseSaveShiftClosing(input);
+        await refreshSupabase();
+      } else {
+        commitDemo((prev) => demoSaveShiftClosing(prev, user, input));
+      }
+      pushToast('success', 'Shift Z-Reading saved to permanent audit log');
     },
     [user, mode, refreshSupabase, commitDemo, pushToast]
   );
@@ -777,10 +941,16 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       receiveBodegaStock,
       dispatchFeedTransfer,
       receiveFeedTransfer,
+      cancelFeedTransfer,
+      recordBodegaAudit,
       openFeedSack,
       adjustPonteStock,
+      updatePontePrice,
       completePosSale,
+      voidPosSale,
       settleCreditSale,
+      recordCreditPayment,
+      saveShiftClosing,
       createProduct,
       updateProductPricing,
       updateStaffRole,
@@ -807,10 +977,16 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       receiveBodegaStock,
       dispatchFeedTransfer,
       receiveFeedTransfer,
+      cancelFeedTransfer,
+      recordBodegaAudit,
       openFeedSack,
       adjustPonteStock,
+      updatePontePrice,
       completePosSale,
+      voidPosSale,
       settleCreditSale,
+      recordCreditPayment,
+      saveShiftClosing,
       createProduct,
       updateProductPricing,
       updateStaffRole,

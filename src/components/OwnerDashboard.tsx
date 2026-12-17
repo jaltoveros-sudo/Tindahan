@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useMemo } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { usePos } from '@/components/PosProvider';
 import {
   formatDateTime,
@@ -25,7 +25,8 @@ export function OwnerDashboard({
 
   const metrics = useMemo(() => {
     const productMap = new Map(snapshot.products.map((p) => [p.id, p]));
-    const todaySales = snapshot.sales.filter((s) => isSameManilaDay(s.created_at));
+    const activeSales = snapshot.sales.filter((s) => !s.is_voided);
+    const todaySales = activeSales.filter((s) => isSameManilaDay(s.created_at));
 
     let panayTodayRev = 0;
     let panayTodayProfit = 0;
@@ -46,8 +47,34 @@ export function OwnerDashboard({
       }
     }
 
-    const unpaidSales = snapshot.sales.filter((s) => s.payment_status === 'unpaid');
-    const unpaidTotal = unpaidSales.reduce((sum, s) => sum + s.total, 0);
+    const unpaidSales = activeSales.filter((s) => s.payment_status === 'unpaid');
+    const unpaidTotal = unpaidSales.reduce(
+      (sum, s) => sum + Math.max(0, s.total - (s.amount_paid ?? 0)),
+      0
+    );
+
+    // 14-day sales velocity per (branch, product_id) for Days-of-Stock-Left forecasting
+    const fourteenDaysAgo = Date.now() - 14 * 86_400_000;
+    const velocityByKey = new Map<string, number>();
+    for (const s of activeSales) {
+      if (new Date(s.created_at).getTime() < fourteenDaysAgo) continue;
+      for (const it of s.items) {
+        const key = `${s.branch_code}:${it.product_id}`;
+        const prod = productMap.get(it.product_id);
+        const units =
+          s.branch_code === 'panay'
+            ? it.kg_equivalent / Math.max(1, prod?.kg_per_sack ?? 50)
+            : it.qty;
+        velocityByKey.set(key, (velocityByKey.get(key) ?? 0) + units);
+      }
+    }
+
+    const bodegaSacksByProduct = new Map<number, number>();
+    for (const b of snapshot.balances) {
+      if (b.branch_code === 'bodega') {
+        bodegaSacksByProduct.set(b.product_id, b.whole_sacks);
+      }
+    }
 
     let bodegaSacks = 0;
     let bodegaValue = 0;
@@ -59,6 +86,7 @@ export function OwnerDashboard({
       branch: 'bodega' | 'panay' | 'ponte';
       productName: string;
       currentLabel: string;
+      forecastNote: string | null;
     }> = [];
 
     for (const b of snapshot.balances) {
@@ -69,32 +97,132 @@ export function OwnerDashboard({
         bodegaSacks += b.whole_sacks;
         bodegaValue += b.whole_sacks * (p.cost_per_sack ?? 0);
         if (b.whole_sacks <= p.low_stock_threshold) {
+          const panayDaily = (velocityByKey.get(`panay:${p.id}`) ?? 0) / 14;
+          const daysLeft =
+            panayDaily > 0 ? Math.max(0.5, round2(b.whole_sacks / panayDaily)) : null;
           lowStockAlerts.push({
             branch: 'bodega',
             productName: p.name,
             currentLabel: `${formatQty(b.whole_sacks)} sacks`,
+            forecastNote: daysLeft ? `~${daysLeft}d supply · Order from supplier` : 'Reorder from supplier',
           });
         }
       } else if (b.branch_code === 'panay') {
         panaySacks += b.whole_sacks;
         panayLooseKg += b.loose_kg;
         if (b.whole_sacks <= Math.max(3, Math.floor(p.low_stock_threshold / 2))) {
+          const daily = (velocityByKey.get(`panay:${p.id}`) ?? 0) / 14;
+          const totalSacksEq =
+            b.whole_sacks + b.loose_kg / Math.max(1, p.kg_per_sack ?? 50);
+          const daysLeft =
+            daily > 0 ? Math.max(0.5, round2(totalSacksEq / daily)) : null;
+          const bodAvail = bodegaSacksByProduct.get(p.id) ?? 0;
           lowStockAlerts.push({
             branch: 'panay',
             productName: p.name,
             currentLabel: `${formatQty(b.whole_sacks)} sacks · ${formatQty(b.loose_kg)} kg`,
+            forecastNote: [
+              daysLeft ? `~${daysLeft}d left` : null,
+              bodAvail > 0 ? `Bodega has ${formatQty(bodAvail)} sacks` : 'Bodega empty',
+            ]
+              .filter(Boolean)
+              .join(' · '),
           });
         }
       } else if (b.branch_code === 'ponte') {
         if (b.unit_qty > 0) ponteItemsInStock += 1;
         if (b.unit_qty <= p.low_stock_threshold) {
+          const daily = (velocityByKey.get(`ponte:${p.id}`) ?? 0) / 14;
+          const daysLeft =
+            daily > 0 ? Math.max(0.5, round2(b.unit_qty / daily)) : null;
           lowStockAlerts.push({
             branch: 'ponte',
             productName: p.name,
             currentLabel: `${formatQty(b.unit_qty)} ${p.veg_unit ?? ''}`,
+            forecastNote: daysLeft ? `~${daysLeft}d left at current pace` : 'Restock at morning market',
           });
         }
       }
+    }
+
+    // Owner Fraud, Shrinkage & Variance Anomaly Watch
+    const riskAlerts: Array<{
+      id: string;
+      severity: 'high' | 'medium';
+      title: string;
+      detail: string;
+      targetTab: WorkspaceTab;
+    }> = [];
+
+    const sevenDaysMs = 7 * 86_400_000;
+    const overdueUtang = unpaidSales.filter(
+      (s) => Date.now() - new Date(s.created_at).getTime() >= sevenDaysMs
+    );
+    if (overdueUtang.length > 0) {
+      const overdueAmt = overdueUtang.reduce(
+        (sum, s) => sum + Math.max(0, s.total - (s.amount_paid ?? 0)),
+        0
+      );
+      riskAlerts.push({
+        id: 'overdue-utang',
+        severity: 'high',
+        title: `${overdueUtang.length} overdue Utang account(s) (7+ days)`,
+        detail: `${formatPeso(overdueAmt)} pending collection`,
+        targetTab: 'sales',
+      });
+    }
+
+    const cashShortages = snapshot.shiftClosings.filter((c) => c.variance <= -50);
+    if (cashShortages.length > 0) {
+      const latest = cashShortages[0];
+      riskAlerts.push({
+        id: 'cash-shortage',
+        severity: 'high',
+        title: `Drawer shortage logged (${formatPeso(latest.variance)})`,
+        detail: `${latest.closed_by_name} · ${latest.branch_code}`,
+        targetTab: 'closing',
+      });
+    }
+
+    const recentVoids = snapshot.sales.filter(
+      (s) => s.is_voided && Date.now() - new Date(s.created_at).getTime() <= sevenDaysMs
+    );
+    if (recentVoids.length > 0) {
+      riskAlerts.push({
+        id: 'recent-voids',
+        severity: 'medium',
+        title: `${recentVoids.length} voided receipt(s) in the last 7 days`,
+        detail: `Latest: ${recentVoids[0].receipt_no} (${recentVoids[0].void_reason ?? 'Audit'})`,
+        targetTab: 'sales',
+      });
+    }
+
+    const highDiscountSales = activeSales.filter(
+      (s) => s.subtotal > 0 && s.discount / s.subtotal > 0.1
+    );
+    if (highDiscountSales.length > 0) {
+      riskAlerts.push({
+        id: 'high-discounts',
+        severity: 'medium',
+        title: `${highDiscountSales.length} sale(s) with >10% discount`,
+        detail: `Review discounts in Sales & Utang`,
+        targetTab: 'sales',
+      });
+    }
+
+    const shrinkageMovements = snapshot.movements.filter(
+      (m) =>
+        (m.movement_type === 'spoilage' || m.movement_type === 'damaged_sack') &&
+        Date.now() - new Date(m.created_at).getTime() <= sevenDaysMs
+    );
+    if (shrinkageMovements.length >= 3) {
+      riskAlerts.push({
+        id: 'shrinkage',
+        severity: 'medium',
+        title: `${shrinkageMovements.length} spoilage / torn-sack logs (7d)`,
+        detail: 'Check Ponte spoilage & Bodega stack handling',
+        targetTab: 'bodega',
+      });
     }
 
     const inTransitCount = snapshot.transfers.filter(
@@ -118,6 +246,7 @@ export function OwnerDashboard({
       panayLooseKg: round2(panayLooseKg),
       ponteItemsInStock,
       lowStockAlerts,
+      riskAlerts,
       inTransitCount,
     };
   }, [snapshot]);
@@ -327,12 +456,60 @@ export function OwnerDashboard({
         </div>
       </div>
 
+      {/* Owner Audit & Anomaly Watch Strip */}
+      <div className="rounded-xl border border-slate-200/80 bg-white p-4 sm:p-5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {metrics.riskAlerts.length > 0 ? (
+              <ShieldAlert className="h-4 w-4 text-amber-600" />
+            ) : (
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+            )}
+            <h3 className="text-sm font-semibold text-slate-900">
+              Audit &amp; Shrinkage Monitor
+            </h3>
+          </div>
+          <span className="text-xs text-slate-400">
+            {metrics.riskAlerts.length === 0
+              ? 'All clear'
+              : `${metrics.riskAlerts.length} item(s) to review`}
+          </span>
+        </div>
+
+        {metrics.riskAlerts.length === 0 ? (
+          <p className="mt-2 text-xs text-slate-500">
+            No drawer shortages, unusual discounts, excessive spoilage, or overdue Utang alerts detected.
+          </p>
+        ) : (
+          <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {metrics.riskAlerts.map((alert) => (
+              <button
+                key={alert.id}
+                type="button"
+                onClick={() => onNavigate(alert.targetTab)}
+                className={`flex items-start justify-between gap-2 rounded-lg border p-3 text-left text-xs transition ${
+                  alert.severity === 'high'
+                    ? 'border-rose-200/80 bg-rose-50/50 hover:bg-rose-50'
+                    : 'border-amber-200/80 bg-amber-50/50 hover:bg-amber-50'
+                }`}
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-900">{alert.title}</p>
+                  <p className="mt-0.5 text-[11px] text-slate-600">{alert.detail}</p>
+                </div>
+                <ArrowRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Bottom Two-Column: Watchlist & Recent Sales */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="rounded-xl border border-slate-200/80 bg-white p-5 lg:col-span-5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900">
-              Low-Stock Watchlist
+              Reorder Forecast &amp; Watchlist
             </h3>
             <span className="text-xs tabular-nums text-slate-400">
               {metrics.lowStockAlerts.length} item(s)
@@ -363,8 +540,9 @@ export function OwnerDashboard({
                       <p className="truncate font-medium text-slate-900">
                         {alert.productName}
                       </p>
-                      <p className="text-[11px] capitalize text-slate-400">
-                        {alert.branch}
+                      <p className="text-[11px] text-slate-400">
+                        <span className="capitalize">{alert.branch}</span>
+                        {alert.forecastNote ? ` · ${alert.forecastNote}` : ''}
                       </p>
                     </div>
                   </div>
@@ -426,17 +604,27 @@ export function OwnerDashboard({
                     </p>
                   </div>
                   <div className="shrink-0 text-right">
-                    <p className="text-xs font-semibold tabular-nums text-slate-950">
+                    <p
+                      className={`text-xs font-semibold tabular-nums ${
+                        s.is_voided ? 'text-slate-400 line-through' : 'text-slate-950'
+                      }`}
+                    >
                       {formatPeso(s.total)}
                     </p>
                     <span
                       className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                        s.payment_status === 'paid'
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-rose-50 text-rose-700'
+                        s.is_voided
+                          ? 'bg-slate-200 text-slate-600'
+                          : s.payment_status === 'paid'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-rose-50 text-rose-700'
                       }`}
                     >
-                      {s.payment_status === 'paid' ? s.payment_method : 'Utang'}
+                      {s.is_voided
+                        ? 'Voided'
+                        : s.payment_status === 'paid'
+                          ? s.payment_method
+                          : 'Utang'}
                     </span>
                   </div>
                 </button>
@@ -486,20 +674,28 @@ export function OwnerDashboard({
                     <td className="py-3 pr-3 text-slate-600">
                       {s.customer_name || 'Walk-in'}
                     </td>
-                    <td className="py-3 pr-3 text-right font-semibold tabular-nums text-slate-900">
+                    <td
+                      className={`py-3 pr-3 text-right font-semibold tabular-nums ${
+                        s.is_voided ? 'text-slate-400 line-through' : 'text-slate-900'
+                      }`}
+                    >
                       {formatPeso(s.total)}
                     </td>
                     <td className="py-3 text-right">
                       <span
                         className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                          s.payment_status === 'paid'
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-rose-50 text-rose-700'
+                          s.is_voided
+                            ? 'bg-slate-200 text-slate-600'
+                            : s.payment_status === 'paid'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-rose-50 text-rose-700'
                         }`}
                       >
-                        {s.payment_status === 'paid'
-                          ? s.payment_method
-                          : 'Utang'}
+                        {s.is_voided
+                          ? 'Voided'
+                          : s.payment_status === 'paid'
+                            ? s.payment_method
+                            : 'Utang'}
                       </span>
                     </td>
                   </tr>
