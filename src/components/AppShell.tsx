@@ -30,6 +30,13 @@ import { DailyClosingView } from '@/components/DailyClosingView';
 import { CatalogManager } from '@/components/CatalogManager';
 import { StaffRolesPanel, SupabaseSetupPanel } from '@/components/StaffAndSetup';
 import { ReceiptModal } from '@/components/ReceiptModal';
+import { OfflineQueueModal } from '@/components/OfflineQueueModal';
+import {
+  clearOfflinePin,
+  hasOfflinePin,
+  saveOfflinePin,
+  verifyOfflinePin,
+} from '@/lib/offline-queue';
 import {
   ROLE_META,
   canAccessTab,
@@ -120,6 +127,7 @@ export function AppShell() {
   const {
     mode,
     isOnline,
+    connectionState,
     offlineQueue,
     syncOfflineQueue,
     loading,
@@ -129,6 +137,7 @@ export function AppShell() {
     snapshot,
     toasts,
     dismissToast,
+    pushToast,
     signInDemoRole,
     signInWithSupabase,
     signOut,
@@ -138,13 +147,29 @@ export function AppShell() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
+  const [queueModalOpen, setQueueModalOpen] = useState(false);
 
-  // Counter Idle Auto-Lock (10 min inactivity or 1-tap manual Lock)
+  // Counter Idle Auto-Lock + Offline-Safe 4-Digit Counter PIN
   const [screenLocked, setScreenLocked] = useState(false);
+  const [pinConfigured, setPinConfigured] = useState(false);
+  const [unlockMode, setUnlockMode] = useState<'pin' | 'password'>('pin');
+  const [unlockPin, setUnlockPin] = useState('');
   const [unlockPassword, setUnlockPassword] = useState('');
+  const [setupPinModalOpen, setSetupPinModalOpen] = useState(false);
+  const [newPinDraft, setNewPinDraft] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
   const lastActivityRef = useRef(0);
+
+  useEffect(() => {
+    if (!user) {
+      setPinConfigured(false);
+      return;
+    }
+    const configured = hasOfflinePin(user.id);
+    setPinConfigured(configured);
+    setUnlockMode(configured ? 'pin' : 'password');
+  }, [user]);
 
   useEffect(() => {
     if (!user) {
@@ -162,7 +187,18 @@ export function AppShell() {
     };
 
     const interval = setInterval(() => {
-      if (!screenLocked && Date.now() - lastActivityRef.current >= IDLE_LOCK_MS) {
+      if (screenLocked) return;
+      // Offline safety: never auto-lock out a cashier while offline unless they set an Offline PIN!
+      if (mode === 'supabase' && !isOnline && !hasOfflinePin(user.id)) {
+        return;
+      }
+      if (Date.now() - lastActivityRef.current >= IDLE_LOCK_MS) {
+        const hasPin = hasOfflinePin(user.id);
+        setPinConfigured(hasPin);
+        setUnlockMode(hasPin ? 'pin' : 'password');
+        setUnlockPin('');
+        setUnlockPassword('');
+        setUnlockError(null);
         setScreenLocked(true);
       }
     }, 15_000);
@@ -177,7 +213,43 @@ export function AppShell() {
       window.removeEventListener('keydown', bumpActivity);
       window.removeEventListener('touchstart', bumpActivity);
     };
-  }, [user, screenLocked]);
+  }, [user, screenLocked, mode, isOnline]);
+
+  function openManualLock() {
+    if (!user) return;
+    setMobileMenuOpen(false);
+    const hasPin = hasOfflinePin(user.id);
+    setPinConfigured(hasPin);
+    if (mode === 'supabase' && !isOnline && !hasPin) {
+      // Prompt cashier to set a quick 4-digit Offline PIN so they don't get locked out offline
+      setNewPinDraft('');
+      setSetupPinModalOpen(true);
+      return;
+    }
+    setUnlockMode(hasPin ? 'pin' : 'password');
+    setUnlockPin('');
+    setUnlockPassword('');
+    setUnlockError(null);
+    setScreenLocked(true);
+  }
+
+  async function handleSaveOfflinePin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!user) return;
+    try {
+      await saveOfflinePin(user.id, newPinDraft);
+      setPinConfigured(true);
+      setUnlockMode('pin');
+      setSetupPinModalOpen(false);
+      setNewPinDraft('');
+      pushToast('success', '4-digit Offline Counter PIN saved on this device.');
+      setUnlockPin('');
+      setUnlockError(null);
+      setScreenLocked(true);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Invalid PIN');
+    }
+  }
 
   async function handleUnlockScreen(e: React.FormEvent) {
     e.preventDefault();
@@ -187,6 +259,32 @@ export function AppShell() {
       lastActivityRef.current = Date.now();
       return;
     }
+
+    if (unlockMode === 'pin' && pinConfigured) {
+      setUnlockBusy(true);
+      setUnlockError(null);
+      try {
+        const ok = await verifyOfflinePin(user.id, unlockPin);
+        if (!ok) {
+          setUnlockError('Incorrect Counter PIN. Try again.');
+        } else {
+          setUnlockPin('');
+          setScreenLocked(false);
+          lastActivityRef.current = Date.now();
+        }
+      } finally {
+        setUnlockBusy(false);
+      }
+      return;
+    }
+
+    if (!isOnline) {
+      setUnlockError(
+        'Internet is offline. Unlock with your 4-digit Offline PIN or reconnect.'
+      );
+      return;
+    }
+
     setUnlockBusy(true);
     setUnlockError(null);
     try {
@@ -308,24 +406,47 @@ export function AppShell() {
             </div>
           </div>
           <div className="flex items-center gap-1.5">
-            <span
-              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                mode === 'supabase'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                  : 'border-slate-200 bg-slate-50 text-slate-600'
+            <button
+              type="button"
+              onClick={() => setQueueModalOpen(true)}
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition hover:opacity-90 ${
+                mode !== 'supabase'
+                  ? 'border-slate-200 bg-slate-50 text-slate-600'
+                  : connectionState === 'offline'
+                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                    : connectionState === 'reconnecting'
+                      ? 'border-sky-200 bg-sky-50 text-sky-700'
+                      : offlineQueue.length > 0
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-700'
               }`}
+              title="Inspect Cloud Sync & Offline Queue"
             >
               <span
                 className={`h-1.5 w-1.5 rounded-full ${
-                  mode === 'supabase'
-                    ? realtimeConnected
-                      ? 'bg-emerald-500'
-                      : 'bg-sky-500'
-                    : 'bg-amber-400'
+                  mode !== 'supabase'
+                    ? 'bg-amber-400'
+                    : connectionState === 'offline'
+                      ? 'bg-amber-500'
+                      : connectionState === 'reconnecting'
+                        ? 'animate-pulse bg-sky-500'
+                        : realtimeConnected
+                          ? 'bg-emerald-500'
+                          : 'bg-sky-500'
                 }`}
               />
-              {mode === 'supabase' ? 'Cloud' : 'Demo'}
-            </span>
+              {mode !== 'supabase'
+                ? 'Demo'
+                : connectionState === 'offline'
+                  ? offlineQueue.length > 0
+                    ? `Offline (${offlineQueue.length})`
+                    : 'Offline'
+                  : connectionState === 'reconnecting'
+                    ? 'Syncing'
+                    : offlineQueue.length > 0
+                      ? `Queue (${offlineQueue.length})`
+                      : 'Cloud'}
+            </button>
             <button
               type="button"
               onClick={() => setMobileMenuOpen(false)}
@@ -419,15 +540,10 @@ export function AppShell() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setUnlockPassword('');
-                setUnlockError(null);
-                setScreenLocked(true);
-              }}
+              onClick={openManualLock}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               aria-label="Lock counter screen"
-              title="Lock Screen"
+              title={pinConfigured ? 'Lock Screen (Offline PIN Ready)' : 'Lock Screen'}
             >
               <Lock className="h-3.5 w-3.5" />
             </button>
@@ -512,28 +628,44 @@ export function AppShell() {
                 <span>
                   {!isOnline ? (
                     <>
-                      <strong>Offline</strong> —{' '}
+                      <strong>Offline Mode</strong> —{' '}
                       {mode === 'supabase'
-                        ? 'sales are stored locally and will sync once signal returns.'
+                        ? `sales, repacks & Utang payments save durably on-device${
+                            offlineQueue.length > 0
+                              ? ` (${offlineQueue.length} queued)`
+                              : ''
+                          }.`
                         : 'local demo continues uninterrupted.'}
                     </>
                   ) : (
                     <>
-                      <strong>{offlineQueue.length} offline sale(s)</strong>{' '}
-                      ready to sync to cloud.
+                      <strong>{offlineQueue.length} queued record(s)</strong>{' '}
+                      {offlineQueue.some((q) => q.status === 'conflict')
+                        ? 'include stock conflicts needing review.'
+                        : 'ready to sync to cloud.'}
                     </>
                   )}
                 </span>
               </div>
-              {isOnline && offlineQueue.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void syncOfflineQueue()}
-                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  onClick={() => setQueueModalOpen(true)}
+                  className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-50"
                 >
-                  Sync Now ({offlineQueue.length})
+                  Inspect Queue ({offlineQueue.length})
                 </button>
-              ) : null}
+                {isOnline && offlineQueue.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => void syncOfflineQueue(true)}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {syncing ? 'Syncing...' : 'Sync Now'}
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -579,6 +711,87 @@ export function AppShell() {
       </div>
 
       <ReceiptModal sale={receiptSale} onClose={() => setReceiptSale(null)} />
+      <OfflineQueueModal
+        open={queueModalOpen}
+        onClose={() => setQueueModalOpen(false)}
+        onViewReceipt={(sale) => setReceiptSale(sale)}
+        pinConfigured={pinConfigured}
+        onOpenPinSetup={() => {
+          setQueueModalOpen(false);
+          setNewPinDraft('');
+          setSetupPinModalOpen(true);
+        }}
+        onClearPin={() => {
+          if (!user) return;
+          clearOfflinePin(user.id);
+          setPinConfigured(false);
+          setUnlockMode('password');
+          pushToast('info', 'Offline Counter PIN removed from this device.');
+        }}
+      />
+
+      {/* Quick 4-Digit Offline PIN Setup Modal */}
+      {setupPinModalOpen ? (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
+          <form
+            onSubmit={handleSaveOfflinePin}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-950">
+                  Set 4-Digit Offline PIN
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Lets you lock &amp; unlock this counter instantly even when internet is down.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSetupPinModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4">
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                Choose 4 to 6 Digits
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]{4,6}"
+                maxLength={6}
+                required
+                value={newPinDraft}
+                onChange={(e) =>
+                  setNewPinDraft(e.target.value.replace(/\D/g, '').slice(0, 6))
+                }
+                placeholder="e.g. 2468"
+                className="h-11 w-full rounded-lg border border-slate-200 px-3 text-center text-lg font-semibold tracking-[0.35em] text-slate-900 outline-none focus:border-slate-900"
+              />
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSetupPinModalOpen(false)}
+                className="min-h-10 rounded-lg border border-slate-200 px-4 text-xs font-medium text-slate-600"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={newPinDraft.length < 4}
+                className="min-h-10 rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+              >
+                Save PIN &amp; Lock
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
       {screenLocked ? (
         <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-md">
           <form
@@ -599,23 +812,78 @@ export function AppShell() {
 
             {mode === 'supabase' ? (
               <div className="mt-5 space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">
-                    Re-enter Password to Resume
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={unlockPassword}
-                    onChange={(e) => {
-                      setUnlockPassword(e.target.value);
-                      if (unlockError) setUnlockError(null);
-                    }}
-                    placeholder="••••••••"
-                    className="h-11 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
-                  />
-                </div>
+                {pinConfigured && isOnline ? (
+                  <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUnlockMode('pin');
+                        setUnlockError(null);
+                      }}
+                      className={`min-h-8 rounded-md font-medium transition ${
+                        unlockMode === 'pin'
+                          ? 'bg-white font-semibold text-slate-950 shadow-2xs'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      Offline PIN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUnlockMode('password');
+                        setUnlockError(null);
+                      }}
+                      className={`min-h-8 rounded-md font-medium transition ${
+                        unlockMode === 'password'
+                          ? 'bg-white font-semibold text-slate-950 shadow-2xs'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      Password
+                    </button>
+                  </div>
+                ) : null}
+
+                {unlockMode === 'pin' && pinConfigured ? (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Enter Counter PIN (Works Offline)
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={unlockPin}
+                      onChange={(e) => {
+                        setUnlockPin(e.target.value.replace(/\D/g, '').slice(0, 6));
+                        if (unlockError) setUnlockError(null);
+                      }}
+                      placeholder="••••"
+                      className="h-11 w-full rounded-lg border border-slate-200 px-3 text-center text-lg font-semibold tracking-[0.35em] text-slate-900 outline-none focus:border-slate-900"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-slate-700">
+                      Re-enter Password to Resume
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      value={unlockPassword}
+                      onChange={(e) => {
+                        setUnlockPassword(e.target.value);
+                        if (unlockError) setUnlockError(null);
+                      }}
+                      placeholder="••••••••"
+                      className="h-11 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
+                    />
+                  </div>
+                )}
+
                 {unlockError ? (
                   <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
                     {unlockError}
@@ -636,6 +904,18 @@ export function AppShell() {
               >
                 {unlockBusy ? 'Verifying...' : 'Unlock Counter'}
               </button>
+              {pinConfigured && mode === 'supabase' && isOnline && unlockMode === 'pin' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnlockMode('password');
+                    setUnlockError(null);
+                  }}
+                  className="flex min-h-8 w-full items-center justify-center text-[11px] font-medium text-slate-400 hover:text-slate-600"
+                >
+                  Forgot PIN? Use Account Password
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => {

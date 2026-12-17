@@ -41,6 +41,52 @@ export type WorkspaceTab =
   | 'staff'
   | 'setup';
 
+export type ConnectionState = 'online' | 'reconnecting' | 'offline';
+
+export type OfflineActionKind =
+  | 'pos_sale'
+  | 'open_sack'
+  | 'ponte_stock'
+  | 'credit_payment';
+
+export type OfflineActionPayload =
+  | { kind: 'pos_sale'; input: CheckoutInput }
+  | {
+      kind: 'open_sack';
+      product_id: number;
+      sacks_to_open: number;
+      notes: string;
+    }
+  | {
+      kind: 'ponte_stock';
+      product_id: number;
+      movement_type: 'supplier_in' | 'spoilage' | 'adjustment';
+      qty_delta: number;
+      notes: string;
+    }
+  | {
+      kind: 'credit_payment';
+      sale_id: number;
+      amount: number;
+      payment_method: Exclude<PaymentMethod, 'credit'>;
+      notes: string;
+    };
+
+export interface OfflineAction {
+  id: string;
+  kind: OfflineActionKind;
+  created_at: string;
+  branch_code: BranchCode;
+  actor_name: string;
+  label: string;
+  amount_peso?: number;
+  attempts: number;
+  last_error: string | null;
+  status: 'pending' | 'conflict';
+  payload: OfflineActionPayload;
+  preview_sale?: Sale;
+}
+
 export interface QueuedOfflineSale {
   local_id: string;
   queued_at: string;

@@ -52,19 +52,34 @@ import {
   supabaseVoidPosSale,
 } from '@/lib/pos-service';
 import {
+  acquireSyncLease,
+  broadcastOfflineSyncUpdate,
   cacheCloudSnapshot,
-  loadCachedCloudSnapshot,
-  loadOfflineQueue,
-  saveOfflineQueue,
+  clearCachedUserProfile,
+  exportOfflineQueueBackup,
+  isConnectivityError,
+  loadCachedCloudSnapshotDurable,
+  loadCachedCloudSnapshotSync,
+  loadCachedUserProfile,
+  loadOfflineQueueDurable,
+  loadOfflineQueueSync,
+  probeCloudHealth,
+  releaseSyncLease,
+  saveCachedUserProfile,
+  saveOfflineQueueDurable,
+  subscribeOfflineSyncBroadcast,
+  withNetworkTimeout,
 } from '@/lib/offline-queue';
+import { formatPeso, round2 } from '@/lib/format';
 import type {
   BodegaAuditInput,
   CheckoutInput,
+  ConnectionState,
   NewProductInput,
+  OfflineAction,
   PaymentMethod,
   PosSnapshot,
   Product,
-  QueuedOfflineSale,
   Sale,
   SaveShiftClosingInput,
   StaffProfile,
@@ -80,8 +95,13 @@ export interface ToastMessage {
 interface PosContextValue {
   mode: 'supabase' | 'demo';
   isOnline: boolean;
-  offlineQueue: QueuedOfflineSale[];
-  syncOfflineQueue: () => Promise<void>;
+  connectionState: ConnectionState;
+  lastSyncedAt: string | null;
+  offlineQueue: OfflineAction[];
+  syncOfflineQueue: (includeConflicts?: boolean) => Promise<void>;
+  retryOfflineItem: (actionId: string) => Promise<void>;
+  discardOfflineItem: (actionId: string) => Promise<void>;
+  exportOfflineBackup: () => void;
   loading: boolean;
   syncing: boolean;
   realtimeConnected: boolean;
@@ -171,23 +191,75 @@ interface PosContextValue {
 const PosContext = createContext<PosContextValue | null>(null);
 
 const DEMO_ROLE_STORAGE_KEY = 'agripos_demo_active_role_v1';
+const CLOUD_MUTATION_TIMEOUT_MS = 6500;
+const CLOUD_READ_TIMEOUT_MS = 8000;
+
+async function replaySingleOfflineAction(action: OfflineAction): Promise<void> {
+  const payload = action.payload;
+  switch (payload.kind) {
+    case 'pos_sale':
+      await withNetworkTimeout(
+        supabaseCompletePosSale(payload.input),
+        CLOUD_READ_TIMEOUT_MS
+      );
+      return;
+    case 'open_sack':
+      await withNetworkTimeout(
+        supabaseOpenFeedSack(
+          payload.product_id,
+          payload.sacks_to_open,
+          payload.notes
+        ),
+        CLOUD_READ_TIMEOUT_MS
+      );
+      return;
+    case 'ponte_stock':
+      await withNetworkTimeout(
+        supabaseAdjustPonteStock(
+          payload.product_id,
+          payload.movement_type,
+          payload.qty_delta,
+          payload.notes
+        ),
+        CLOUD_READ_TIMEOUT_MS
+      );
+      return;
+    case 'credit_payment':
+      await withNetworkTimeout(
+        supabaseRecordCreditPayment(
+          payload.sale_id,
+          payload.amount,
+          payload.payment_method,
+          payload.notes
+        ),
+        CLOUD_READ_TIMEOUT_MS
+      );
+      return;
+  }
+}
 
 export function PosProvider({ children }: { children: React.ReactNode }) {
-  const { isConfigured } = getSupabaseConfig();
+  const { url: supabaseUrl, key: supabaseKey, isConfigured } = getSupabaseConfig();
   const mode: 'supabase' | 'demo' = isConfigured ? 'supabase' : 'demo';
 
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
-  const [isOnline, setIsOnline] = useState(true);
-  const [offlineQueue, setOfflineQueue] = useState<QueuedOfflineSale[]>([]);
+  const [connectionState, setConnectionState] = useState<ConnectionState>('online');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineAction[]>([]);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [user, setUser] = useState<StaffProfile | null>(null);
   const [snapshot, setSnapshot] = useState<PosSnapshot>(() =>
     createDemoSeedSnapshot()
   );
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
   const isOwnerRef = useRef(false);
   isOwnerRef.current = user?.role === 'owner';
+  const tabIdRef = useRef<string>(generateClientTxId());
+  const syncInFlightRef = useRef(false);
+
+  const isOnline = connectionState !== 'offline';
 
   const pushToast = useCallback((kind: ToastMessage['kind'], text: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -201,101 +273,279 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const refreshSupabase = useCallback(async (ownerOverride?: boolean) => {
-    if (mode !== 'supabase') return;
-    setSyncing(true);
-    try {
-      const next = await fetchSupabaseSnapshot(
-        ownerOverride ?? isOwnerRef.current
-      );
-      setSnapshot(next);
-      cacheCloudSnapshot(next);
-    } catch (err) {
-      const cached = loadCachedCloudSnapshot();
-      if (cached) {
-        setSnapshot(cached);
+  const persistQueue = useCallback(
+    async (nextQueue: OfflineAction[]) => {
+      setOfflineQueue(nextQueue);
+      const res = await saveOfflineQueueDurable(nextQueue);
+      if (!res.ok && res.warning) {
+        pushToast('error', res.warning);
       }
-      pushToast(
-        'error',
-        err instanceof Error ? err.message : 'Failed to sync with Supabase'
-      );
-    } finally {
-      setSyncing(false);
-    }
-  }, [mode, pushToast]);
+      broadcastOfflineSyncUpdate();
+    },
+    [pushToast]
+  );
 
-  const syncOfflineQueue = useCallback(async () => {
-    if (mode !== 'supabase') return;
-    const queued = loadOfflineQueue();
-    if (queued.length === 0) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      pushToast('info', 'Still offline. Pending sales stay safely queued.');
-      return;
-    }
-
-    setSyncing(true);
-    const remaining: QueuedOfflineSale[] = [];
-    let syncedCount = 0;
-
-    for (const entry of queued) {
+  const refreshSupabase = useCallback(
+    async (ownerOverride?: boolean, silent = false) => {
+      if (mode !== 'supabase') return;
+      setSyncing(true);
       try {
-        await supabaseCompletePosSale(entry.input);
-        syncedCount += 1;
-      } catch {
-        remaining.push(entry);
+        const next = await withNetworkTimeout(
+          fetchSupabaseSnapshot(ownerOverride ?? isOwnerRef.current),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        setSnapshot(next);
+        cacheCloudSnapshot(next);
+        setConnectionState('online');
+        setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        if (isConnectivityError(err)) {
+          setConnectionState('offline');
+          const cached =
+            (await loadCachedCloudSnapshotDurable()) ??
+            loadCachedCloudSnapshotSync();
+          if (cached) {
+            setSnapshot(cached);
+          }
+          if (!silent) {
+            pushToast(
+              'info',
+              'Cloud unreachable — using cached counter data. Sales will queue locally.'
+            );
+          }
+        } else if (!silent) {
+          pushToast(
+            'error',
+            err instanceof Error ? err.message : 'Failed to sync with Supabase'
+          );
+        }
+      } finally {
+        setSyncing(false);
       }
-    }
+    },
+    [mode, pushToast]
+  );
 
-    saveOfflineQueue(remaining);
-    setOfflineQueue(remaining);
+  const runFifoSync = useCallback(
+    async (opts?: { includeConflicts?: boolean; onlyActionId?: string; silent?: boolean }) => {
+      if (mode !== 'supabase') return;
+      if (syncInFlightRef.current) return;
 
-    if (syncedCount > 0) {
-      await refreshSupabase();
-      pushToast(
-        'success',
-        `Synced ${syncedCount} offline sale(s) to Supabase Cloud!`
-      );
-    }
-    if (remaining.length > 0) {
-      pushToast(
-        'error',
-        `${remaining.length} queued sale(s) still waiting to sync.`
-      );
-    }
-    setSyncing(false);
-  }, [mode, refreshSupabase, pushToast]);
+      const currentQueue = await loadOfflineQueueDurable();
+      if (currentQueue.length === 0) {
+        setOfflineQueue([]);
+        return;
+      }
 
-  // Browser online/offline monitoring & auto-sync when signal returns
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setConnectionState('offline');
+        if (!opts?.silent) {
+          pushToast('info', 'Still offline — queued items stay safely stored on device.');
+        }
+        return;
+      }
+
+      const tabId = tabIdRef.current;
+      if (!acquireSyncLease(tabId)) {
+        return;
+      }
+
+      syncInFlightRef.current = true;
+      setSyncing(true);
+      setConnectionState('reconnecting');
+
+      const remaining: OfflineAction[] = [];
+      let syncedCount = 0;
+      let conflictCount = 0;
+      let hitNetworkFailure = false;
+
+      try {
+        for (let i = 0; i < currentQueue.length; i++) {
+          const item = currentQueue[i];
+
+          if (hitNetworkFailure) {
+            remaining.push(item);
+            continue;
+          }
+
+          if (opts?.onlyActionId && item.id !== opts.onlyActionId) {
+            remaining.push(item);
+            continue;
+          }
+
+          if (!opts?.onlyActionId && !opts?.includeConflicts && item.status === 'conflict') {
+            remaining.push(item);
+            continue;
+          }
+
+          try {
+            await replaySingleOfflineAction(item);
+            syncedCount += 1;
+          } catch (err) {
+            if (isConnectivityError(err)) {
+              hitNetworkFailure = true;
+              setConnectionState('offline');
+              remaining.push({
+                ...item,
+                attempts: item.attempts + 1,
+                last_error: 'Waiting for stable internet connection',
+              });
+            } else {
+              conflictCount += 1;
+              remaining.push({
+                ...item,
+                status: 'conflict',
+                attempts: item.attempts + 1,
+                last_error:
+                  err instanceof Error ? err.message : 'Cloud rejected transaction',
+              });
+            }
+          }
+        }
+
+        await persistQueue(remaining);
+
+        if (!hitNetworkFailure) {
+          setConnectionState('online');
+        }
+
+        if (syncedCount > 0) {
+          await refreshSupabase(undefined, true);
+          pushToast(
+            'success',
+            `Synced ${syncedCount} offline transaction(s) to Supabase Cloud.`
+          );
+        }
+        if (conflictCount > 0) {
+          pushToast(
+            'error',
+            `${conflictCount} queued item(s) need attention — tap Pending Sync to resolve.`
+          );
+        } else if (hitNetworkFailure && !opts?.silent) {
+          pushToast(
+            'info',
+            'Internet unstable — pending transactions remain safely stored on device.'
+          );
+        }
+      } finally {
+        releaseSyncLease(tabId);
+        syncInFlightRef.current = false;
+        setSyncing(false);
+      }
+    },
+    [mode, persistQueue, refreshSupabase, pushToast]
+  );
+
+  const syncOfflineQueue = useCallback(
+    async (includeConflicts = true) => {
+      await runFifoSync({ includeConflicts, silent: false });
+    },
+    [runFifoSync]
+  );
+
+  const retryOfflineItem = useCallback(
+    async (actionId: string) => {
+      await runFifoSync({ includeConflicts: true, onlyActionId: actionId, silent: false });
+    },
+    [runFifoSync]
+  );
+
+  const discardOfflineItem = useCallback(
+    async (actionId: string) => {
+      const current = await loadOfflineQueueDurable();
+      const next = current.filter((item) => item.id !== actionId);
+      await persistQueue(next);
+      pushToast('info', 'Removed item from local offline queue.');
+    },
+    [persistQueue, pushToast]
+  );
+
+  const exportOfflineBackup = useCallback(() => {
+    exportOfflineQueueBackup(offlineQueue);
+    pushToast('success', 'Downloaded offline queue backup JSON.');
+  }, [offlineQueue, pushToast]);
+
+  // Hydrate durable queue from IndexedDB + listen to browser online/offline & sibling tabs
   useEffect(() => {
-    setIsOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
-    setOfflineQueue(loadOfflineQueue());
+    const initialOnline =
+      typeof navigator === 'undefined' ? true : navigator.onLine;
+    setConnectionState(initialOnline ? 'online' : 'offline');
+    setOfflineQueue(loadOfflineQueueSync());
+
+    void loadOfflineQueueDurable().then((q) => {
+      if (q.length > 0) setOfflineQueue(q);
+    });
 
     const handleOnline = () => {
-      setIsOnline(true);
-      pushToast('info', 'Internet restored — checking pending sync...');
+      setConnectionState('reconnecting');
+      pushToast('info', 'Signal restored — syncing pending counter records...');
       if (mode === 'supabase') {
-        void syncOfflineQueue();
+        void runFifoSync({ includeConflicts: false, silent: true }).then(() =>
+          refreshSupabase(undefined, true)
+        );
+      } else {
+        setConnectionState('online');
       }
     };
+
     const handleOffline = () => {
-      setIsOnline(false);
+      setConnectionState('offline');
       pushToast(
         'info',
         mode === 'supabase'
-          ? 'Connection dropped — new sales will queue locally and sync automatically.'
+          ? 'Offline mode — counter sales, repacks & Utang payments save locally.'
           : 'Offline detected — Local Demo Mode continues uninterrupted.'
       );
     };
 
+    const unsubBroadcast = subscribeOfflineSyncBroadcast(() => {
+      void loadOfflineQueueDurable().then((q) => setOfflineQueue(q));
+      if (mode === 'supabase' && isOnline) {
+        void refreshSupabase(undefined, true);
+      }
+    });
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     return () => {
+      unsubBroadcast();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [mode, pushToast, syncOfflineQueue]);
+  }, [mode, isOnline, pushToast, runFifoSync, refreshSupabase]);
 
-  // Initial load: Demo or Supabase Auth + Realtime
+  // Zombie Wi-Fi background recovery probe: detects real internet restoration
+  // even when the store router stayed up and browser never fired `online`.
+  useEffect(() => {
+    if (mode !== 'supabase' || !user) return;
+    const hasPending = offlineQueue.some((item) => item.status === 'pending');
+    if (connectionState === 'online' && !hasPending) return;
+
+    const timer = setInterval(async () => {
+      const healthy = await probeCloudHealth(supabaseUrl, supabaseKey, 3500);
+      if (healthy) {
+        setConnectionState('online');
+        if (hasPending) {
+          await runFifoSync({ includeConflicts: false, silent: true });
+        } else {
+          await refreshSupabase(undefined, true);
+        }
+      }
+    }, 20_000);
+
+    return () => clearInterval(timer);
+  }, [
+    mode,
+    user,
+    connectionState,
+    offlineQueue,
+    supabaseUrl,
+    supabaseKey,
+    runFifoSync,
+    refreshSupabase,
+  ]);
+
+  // Initial load: Demo or Supabase Auth (with True Offline Session Restore!)
   useEffect(() => {
     if (mode === 'demo') {
       const loaded = loadDemoSnapshot();
@@ -308,7 +558,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
           const found = loaded.staff.find((s) => s.role === savedRole);
           setUser(found ?? DEMO_STAFF[0]);
         } else {
-          setUser(null); // Show clean Role-Based Login screen first
+          setUser(null);
         }
       } catch {
         setUser(null);
@@ -317,29 +567,87 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Live Supabase mode
     let active = true;
     const supabase = createClient();
 
+    async function restoreOfflineCounterSession(): Promise<boolean> {
+      const cachedProfile = loadCachedUserProfile();
+      if (!cachedProfile || !cachedProfile.is_active) return false;
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      // Keep counter running if local session token or cached staff profile is valid on this device
+      if (!session && !cachedProfile) return false;
+
+      if (!active) return true;
+      isOwnerRef.current = cachedProfile.role === 'owner';
+      setUser(cachedProfile);
+      setConnectionState('offline');
+      const cachedSnap =
+        (await loadCachedCloudSnapshotDurable()) ?? loadCachedCloudSnapshotSync();
+      if (cachedSnap && active) {
+        setSnapshot(cachedSnap);
+      }
+      pushToast(
+        'info',
+        `Offline mode — resumed ${cachedProfile.full_name} from local counter cache.`
+      );
+      return true;
+    }
+
     async function loadSessionAndProfile() {
       try {
-        const {
-          data: { user: authUser },
-        } = await supabase.auth.getUser();
+        // Fast-path: if browser already knows it's offline, boot immediately from cache without waiting!
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          const restored = await restoreOfflineCounterSession();
+          if (!restored && active) {
+            setUser(null);
+          }
+          if (active) setLoading(false);
+          return;
+        }
+
+        const authRes = (await withNetworkTimeout(
+          supabase.auth.getUser(),
+          5000
+        )) as {
+          data: { user: { id: string; email?: string } | null };
+          error: Error | null;
+        };
+        const authUser = authRes.data?.user ?? null;
+        const authErr = authRes.error ?? null;
 
         if (!active) return;
 
+        if (authErr && isConnectivityError(authErr)) {
+          const restored = await restoreOfflineCounterSession();
+          if (!restored && active) setUser(null);
+          if (active) setLoading(false);
+          return;
+        }
+
         if (!authUser) {
+          clearCachedUserProfile();
           setUser(null);
           setLoading(false);
           return;
         }
 
-        const { data: profile, error } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', authUser.id)
-          .single();
+        const { data: profile, error } = await withNetworkTimeout(
+          Promise.resolve(
+            supabase.from('profiles').select('*').eq('id', authUser.id).single()
+          ),
+          5000
+        );
+
+        if (!active) return;
+
+        if (error && isConnectivityError(error)) {
+          const restored = await restoreOfflineCounterSession();
+          if (!restored && active) setUser(null);
+          if (active) setLoading(false);
+          return;
+        }
 
         if (error || !profile) {
           pushToast(
@@ -353,6 +661,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
 
         if (!profile.is_active) {
           await supabase.auth.signOut();
+          clearCachedUserProfile();
           pushToast(
             'error',
             'Account is inactive or awaiting Owner activation.'
@@ -365,21 +674,47 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         const staffRole = profile.role as UserRole;
         isOwnerRef.current = staffRole === 'owner';
 
-        setUser({
+        const verifiedUser: StaffProfile = {
           id: String(profile.id),
           email: String(profile.email),
           full_name: String(profile.full_name),
           role: staffRole,
           branch_code: profile.branch_code ?? null,
           is_active: Boolean(profile.is_active),
-        });
+        };
+        setUser(verifiedUser);
+        saveCachedUserProfile(verifiedUser);
 
-        const next = await fetchSupabaseSnapshot(staffRole === 'owner');
-        if (active) {
-          setSnapshot(next);
+        try {
+          const next = await withNetworkTimeout(
+            fetchSupabaseSnapshot(staffRole === 'owner'),
+            CLOUD_READ_TIMEOUT_MS
+          );
+          if (active) {
+            setSnapshot(next);
+            cacheCloudSnapshot(next);
+            setConnectionState('online');
+            setLastSyncedAt(new Date().toISOString());
+          }
+        } catch (snapErr) {
+          if (isConnectivityError(snapErr)) {
+            setConnectionState('offline');
+            const cached =
+              (await loadCachedCloudSnapshotDurable()) ??
+              loadCachedCloudSnapshotSync();
+            if (cached && active) setSnapshot(cached);
+          } else if (active) {
+            pushToast(
+              'error',
+              snapErr instanceof Error ? snapErr.message : 'Failed to load data'
+            );
+          }
         }
       } catch (err) {
-        if (active) {
+        if (isConnectivityError(err)) {
+          const restored = await restoreOfflineCounterSession();
+          if (!restored && active) setUser(null);
+        } else if (active) {
           pushToast(
             'error',
             err instanceof Error ? err.message : 'Failed to connect to Supabase'
@@ -390,12 +725,19 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    loadSessionAndProfile();
+    void loadSessionAndProfile();
 
     const {
       data: { subscription: authSub },
-    } = supabase.auth.onAuthStateChange(() => {
-      loadSessionAndProfile();
+    } = supabase.auth.onAuthStateChange((event: string) => {
+      if (event === 'SIGNED_OUT') {
+        clearCachedUserProfile();
+        setUser(null);
+        return;
+      }
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        void loadSessionAndProfile();
+      }
     });
 
     return () => {
@@ -404,9 +746,9 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     };
   }, [mode, pushToast]);
 
-  // Realtime subscription when signed in on Supabase mode (debounced to avoid burst refetches)
+  // Realtime subscription when signed in on Supabase mode (debounced)
   useEffect(() => {
-    if (mode !== 'supabase' || !user) {
+    if (mode !== 'supabase' || !user || connectionState === 'offline') {
       setRealtimeConnected(false);
       return;
     }
@@ -416,7 +758,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     const scheduleRefresh = () => {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        void refreshSupabase();
+        void refreshSupabase(undefined, true);
       }, 350);
     };
 
@@ -461,7 +803,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       supabase.removeChannel(channel);
       setRealtimeConnected(false);
     };
-  }, [mode, user, refreshSupabase]);
+  }, [mode, user, connectionState, refreshSupabase]);
 
   const signInDemoRole = useCallback(
     (role: UserRole) => {
@@ -483,11 +825,15 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
   const signInWithSupabase = useCallback(
     async (email: string, password: string) => {
       const supabase = createClient();
-      const { error } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
-      });
-      if (error) throw new Error(error.message);
+      const signInRes = (await withNetworkTimeout(
+        supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        }),
+        8000
+      )) as { error: { message: string } | null };
+      if (signInRes.error) throw new Error(signInRes.error.message);
+      setConnectionState('online');
       pushToast('success', 'Signed in to AgriPOS Cloud');
     },
     [pushToast]
@@ -506,16 +852,21 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       if (error) throw new Error(error.message);
       pushToast(
         'success',
-        'Account created! Check email confirmation if enabled, or sign in.'
+        'Account created! Awaiting Owner activation.'
       );
     },
     [pushToast]
   );
 
   const signOut = useCallback(async () => {
+    clearCachedUserProfile();
     if (mode === 'supabase') {
       const supabase = createClient();
-      await supabase.auth.signOut();
+      try {
+        await withNetworkTimeout(supabase.auth.signOut(), 3500);
+      } catch {
+        // Still clear local state even if signing out offline
+      }
     } else {
       try {
         window.localStorage.removeItem(DEMO_ROLE_STORAGE_KEY);
@@ -529,7 +880,7 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
 
   const refresh = useCallback(async () => {
     if (mode === 'supabase') {
-      await refreshSupabase();
+      await refreshSupabase(undefined, false);
     } else {
       setSnapshot(loadDemoSnapshot());
     }
@@ -562,8 +913,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     ) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseReceiveBodegaStock(productId, sacksQty, supplierName, notes);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseReceiveBodegaStock(productId, sacksQty, supplierName, notes),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoReceiveBodegaStock(prev, user, productId, sacksQty, supplierName, notes)
@@ -583,8 +937,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     ) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseDispatchFeedTransfer(productId, sacksQty, instantReceive, notes);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseDispatchFeedTransfer(productId, sacksQty, instantReceive, notes),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoDispatchFeedTransfer(prev, user, productId, sacksQty, instantReceive, notes)
@@ -604,8 +961,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (transferId: number) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseReceiveFeedTransfer(transferId);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseReceiveFeedTransfer(transferId),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) => demoReceiveFeedTransfer(prev, user, transferId));
       }
@@ -618,8 +978,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (transferId: number, reason: string) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseCancelFeedTransfer(transferId, reason);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseCancelFeedTransfer(transferId, reason),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoCancelFeedTransfer(prev, user, transferId, reason)
@@ -634,8 +997,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (input: BodegaAuditInput) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseRecordBodegaAudit(input);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseRecordBodegaAudit(input),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) => demoRecordBodegaAudit(prev, user, input));
       }
@@ -653,21 +1019,76 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (productId: number, sacksToOpen: number, notes: string) => {
       if (!user) throw new Error('Not signed in');
       const prod = snapshot.products.find((p) => p.id === productId);
-      if (mode === 'supabase') {
-        await supabaseOpenFeedSack(productId, sacksToOpen, notes);
-        await refreshSupabase();
-      } else {
-        commitDemo((prev) =>
-          demoOpenFeedSack(prev, user, productId, sacksToOpen, notes)
-        );
-      }
       const kgAdded = sacksToOpen * (prod?.kg_per_sack ?? 50);
+
+      if (mode === 'supabase') {
+        const currentlyOffline =
+          connectionState === 'offline' ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+        if (!currentlyOffline) {
+          try {
+            await withNetworkTimeout(
+              supabaseOpenFeedSack(productId, sacksToOpen, notes),
+              CLOUD_MUTATION_TIMEOUT_MS
+            );
+            await refreshSupabase(undefined, true);
+            pushToast(
+              'success',
+              `Opened ${sacksToOpen} sack(s) → +${kgAdded} kg ready for per-kilo sales`
+            );
+            return;
+          } catch (err) {
+            if (!isConnectivityError(err)) throw err;
+            setConnectionState('offline');
+          }
+        }
+
+        // Offline FIFO fallback for Panay sack opening
+        const nextSnap = demoOpenFeedSack(snapshot, user, productId, sacksToOpen, notes);
+        setSnapshot(nextSnap);
+        cacheCloudSnapshot(nextSnap);
+
+        const action: OfflineAction = {
+          id: generateClientTxId(),
+          kind: 'open_sack',
+          created_at: new Date().toISOString(),
+          branch_code: 'panay',
+          actor_name: user.full_name,
+          label: `Open ${sacksToOpen} sack(s) ${prod?.name ?? `#${productId}`} (+${kgAdded} kg)`,
+          attempts: 0,
+          last_error: null,
+          status: 'pending',
+          payload: {
+            kind: 'open_sack',
+            product_id: productId,
+            sacks_to_open: sacksToOpen,
+            notes,
+          },
+        };
+        const currentQ = await loadOfflineQueueDurable();
+        await persistQueue([...currentQ, action]);
+        pushToast('info', 'Saved sack repack offline — will auto-sync to cloud.');
+        return;
+      }
+
+      commitDemo((prev) =>
+        demoOpenFeedSack(prev, user, productId, sacksToOpen, notes)
+      );
       pushToast(
         'success',
         `Opened ${sacksToOpen} sack(s) → +${kgAdded} kg ready for per-kilo sales`
       );
     },
-    [user, snapshot.products, mode, refreshSupabase, commitDemo, pushToast]
+    [
+      user,
+      snapshot,
+      mode,
+      connectionState,
+      refreshSupabase,
+      persistQueue,
+      commitDemo,
+      pushToast,
+    ]
   );
 
   const adjustPonteStock = useCallback(
@@ -678,14 +1099,72 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       notes: string
     ) => {
       if (!user) throw new Error('Not signed in');
+      const prod = snapshot.products.find((p) => p.id === productId);
+
       if (mode === 'supabase') {
-        await supabaseAdjustPonteStock(productId, movementType, qtyDelta, notes);
-        await refreshSupabase();
-      } else {
-        commitDemo((prev) =>
-          demoAdjustPonteStock(prev, user, productId, movementType, qtyDelta, notes)
+        const currentlyOffline =
+          connectionState === 'offline' ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+        if (!currentlyOffline) {
+          try {
+            await withNetworkTimeout(
+              supabaseAdjustPonteStock(productId, movementType, qtyDelta, notes),
+              CLOUD_MUTATION_TIMEOUT_MS
+            );
+            await refreshSupabase(undefined, true);
+            pushToast(
+              'success',
+              movementType === 'spoilage'
+                ? 'Spoilage recorded and deducted from Ponte stock'
+                : 'Ponte vegetable inventory updated'
+            );
+            return;
+          } catch (err) {
+            if (!isConnectivityError(err)) throw err;
+            setConnectionState('offline');
+          }
+        }
+
+        const nextSnap = demoAdjustPonteStock(
+          snapshot,
+          user,
+          productId,
+          movementType,
+          qtyDelta,
+          notes
         );
+        setSnapshot(nextSnap);
+        cacheCloudSnapshot(nextSnap);
+
+        const action: OfflineAction = {
+          id: generateClientTxId(),
+          kind: 'ponte_stock',
+          created_at: new Date().toISOString(),
+          branch_code: 'ponte',
+          actor_name: user.full_name,
+          label: `${movementType === 'spoilage' ? 'Spoilage' : 'Restock'} ${
+            prod?.name ?? `#${productId}`
+          } (${qtyDelta > 0 ? '+' : ''}${qtyDelta} ${prod?.veg_unit ?? ''})`,
+          attempts: 0,
+          last_error: null,
+          status: 'pending',
+          payload: {
+            kind: 'ponte_stock',
+            product_id: productId,
+            movement_type: movementType,
+            qty_delta: qtyDelta,
+            notes,
+          },
+        };
+        const currentQ = await loadOfflineQueueDurable();
+        await persistQueue([...currentQ, action]);
+        pushToast('info', 'Saved Ponte stock update offline — will auto-sync.');
+        return;
       }
+
+      commitDemo((prev) =>
+        demoAdjustPonteStock(prev, user, productId, movementType, qtyDelta, notes)
+      );
       pushToast(
         'success',
         movementType === 'spoilage'
@@ -693,15 +1172,27 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
           : 'Ponte vegetable inventory updated'
       );
     },
-    [user, mode, refreshSupabase, commitDemo, pushToast]
+    [
+      user,
+      snapshot,
+      mode,
+      connectionState,
+      refreshSupabase,
+      persistQueue,
+      commitDemo,
+      pushToast,
+    ]
   );
 
   const updatePontePrice = useCallback(
     async (productId: number, newPrice: number, reason = '') => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseUpdatePontePrice(productId, newPrice, reason);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseUpdatePontePrice(productId, newPrice, reason),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoUpdatePontePrice(prev, user, productId, newPrice, reason)
@@ -715,44 +1206,47 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
   const completePosSale = useCallback(
     async (input: CheckoutInput): Promise<Sale | null> => {
       if (!user) throw new Error('Not signed in');
-      // Attach stable client_tx_id UUID for idempotent retries & offline queue replay
+      const txId = input.client_tx_id ?? generateClientTxId();
       const txInput: CheckoutInput = {
         ...input,
-        client_tx_id: input.client_tx_id ?? generateClientTxId(),
+        client_tx_id: txId,
       };
 
       if (mode === 'supabase') {
         const currentlyOffline =
-          typeof navigator !== 'undefined' && !navigator.onLine;
+          connectionState === 'offline' ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+
         if (!currentlyOffline) {
           try {
-            const saleId = await supabaseCompletePosSale(txInput);
-            const fresh = await fetchSupabaseSnapshot(isOwnerRef.current);
+            const saleId = await withNetworkTimeout(
+              supabaseCompletePosSale(txInput),
+              CLOUD_MUTATION_TIMEOUT_MS
+            );
+            const fresh = await withNetworkTimeout(
+              fetchSupabaseSnapshot(isOwnerRef.current),
+              CLOUD_READ_TIMEOUT_MS
+            );
             setSnapshot(fresh);
             cacheCloudSnapshot(fresh);
+            setConnectionState('online');
+            setLastSyncedAt(new Date().toISOString());
             const created =
               fresh.sales.find((s) => s.id === saleId) ?? fresh.sales[0] ?? null;
-            pushToast(
-              'success',
-              `Sale completed (${created?.receipt_no ?? 'OK'})`
-            );
+            pushToast('success', `Sale completed (${created?.receipt_no ?? 'OK'})`);
             return created;
           } catch (err) {
-            const msg = err instanceof Error ? err.message : '';
-            const isNetworkError =
-              msg.toLowerCase().includes('fetch') ||
-              msg.toLowerCase().includes('network') ||
-              (typeof navigator !== 'undefined' && !navigator.onLine);
-            if (!isNetworkError) throw err;
+            if (!isConnectivityError(err)) throw err;
+            setConnectionState('offline');
           }
         }
 
-        // Offline fallback: apply optimistic local stock update & queue for idempotent sync
+        // Fast Zombie Wi-Fi / Offline Failover: optimistic stock deduction + durable FIFO queue
         const optimistic = demoCompletePosSale(snapshot, user, txInput);
         const queuedSale: Sale = {
           ...optimistic.sale,
           receipt_no: `OFF-${optimistic.sale.receipt_no}`,
-          notes: [optimistic.sale.notes, 'Queued offline — pending cloud sync']
+          notes: [optimistic.sale.notes, 'Offline copy — pending cloud sync']
             .filter(Boolean)
             .join(' • '),
         };
@@ -763,61 +1257,59 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
         setSnapshot(updatedSnapshot);
         cacheCloudSnapshot(updatedSnapshot);
 
-        const nextQueue: QueuedOfflineSale[] = [
-          ...loadOfflineQueue(),
-          {
-            local_id: txInput.client_tx_id ?? queuedSale.receipt_no,
-            queued_at: new Date().toISOString(),
-            input: txInput,
-            preview_receipt_no: queuedSale.receipt_no,
-            preview_total: queuedSale.total,
-          },
-        ];
-        saveOfflineQueue(nextQueue);
-        setOfflineQueue(nextQueue);
+        const action: OfflineAction = {
+          id: txId,
+          kind: 'pos_sale',
+          created_at: queuedSale.created_at,
+          branch_code: txInput.branch_code,
+          actor_name: user.full_name,
+          label: `${
+            txInput.branch_code === 'panay' ? 'Panay' : 'Ponte'
+          } Sale · ${formatPeso(queuedSale.total)} (${queuedSale.items.length} item${
+            queuedSale.items.length === 1 ? '' : 's'
+          })`,
+          amount_peso: queuedSale.total,
+          attempts: 0,
+          last_error: null,
+          status: 'pending',
+          payload: { kind: 'pos_sale', input: txInput },
+          preview_sale: queuedSale,
+        };
+
+        const currentQ = await loadOfflineQueueDurable();
+        await persistQueue([...currentQ, action]);
         pushToast(
           'info',
-          `Saved offline (${queuedSale.receipt_no}) — will auto-sync safely when internet returns.`
+          `Saved offline (${queuedSale.receipt_no}) — will auto-sync when cloud reconnects.`
         );
         return queuedSale;
-      } else {
-        const result = demoCompletePosSale(snapshot, user, txInput);
-        setSnapshot(result.snapshot);
-        saveDemoSnapshot(result.snapshot);
-        if (result.autoOpenedNotes.length > 0) {
-          pushToast('info', result.autoOpenedNotes[0]);
-        }
-        pushToast('success', `Sale completed (${result.sale.receipt_no})`);
-        return result.sale;
       }
+
+      const result = demoCompletePosSale(snapshot, user, txInput);
+      setSnapshot(result.snapshot);
+      saveDemoSnapshot(result.snapshot);
+      if (result.autoOpenedNotes.length > 0) {
+        pushToast('info', result.autoOpenedNotes[0]);
+      }
+      pushToast('success', `Sale completed (${result.sale.receipt_no})`);
+      return result.sale;
     },
-    [user, mode, snapshot, pushToast]
+    [user, mode, connectionState, snapshot, persistQueue, pushToast]
   );
 
   const voidPosSale = useCallback(
     async (saleId: number, reason: string) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseVoidPosSale(saleId, reason);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseVoidPosSale(saleId, reason),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) => demoVoidPosSale(prev, user, saleId, reason));
       }
       pushToast('info', 'Receipt voided and stock restored to inventory.');
-    },
-    [user, mode, refreshSupabase, commitDemo, pushToast]
-  );
-
-  const settleCreditSale = useCallback(
-    async (saleId: number, method: Exclude<PaymentMethod, 'credit'>) => {
-      if (!user) throw new Error('Not signed in');
-      if (mode === 'supabase') {
-        await supabaseSettleCreditSale(saleId, method);
-        await refreshSupabase();
-      } else {
-        commitDemo((prev) => demoSettleCreditSale(prev, user, saleId, method));
-      }
-      pushToast('success', `Credit sale settled via ${method.toUpperCase()}`);
     },
     [user, mode, refreshSupabase, commitDemo, pushToast]
   );
@@ -830,25 +1322,138 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
       notes = ''
     ) => {
       if (!user) throw new Error('Not signed in');
+      const targetSale = snapshot.sales.find((s) => s.id === saleId);
+
       if (mode === 'supabase') {
-        await supabaseRecordCreditPayment(saleId, amount, method, notes);
-        await refreshSupabase();
-      } else {
-        commitDemo((prev) =>
-          demoRecordCreditPayment(prev, user, saleId, amount, method, notes)
+        const currentlyOffline =
+          connectionState === 'offline' ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+        if (!currentlyOffline) {
+          try {
+            await withNetworkTimeout(
+              supabaseRecordCreditPayment(saleId, amount, method, notes),
+              CLOUD_MUTATION_TIMEOUT_MS
+            );
+            await refreshSupabase(undefined, true);
+            pushToast('success', `Recorded Utang payment via ${method.toUpperCase()}`);
+            return;
+          } catch (err) {
+            if (!isConnectivityError(err)) throw err;
+            setConnectionState('offline');
+          }
+        }
+
+        const nextSnap = demoRecordCreditPayment(
+          snapshot,
+          user,
+          saleId,
+          amount,
+          method,
+          notes
         );
+        setSnapshot(nextSnap);
+        cacheCloudSnapshot(nextSnap);
+
+        const action: OfflineAction = {
+          id: generateClientTxId(),
+          kind: 'credit_payment',
+          created_at: new Date().toISOString(),
+          branch_code: targetSale?.branch_code ?? 'panay',
+          actor_name: user.full_name,
+          label: `Utang Payment · ${formatPeso(amount)} (${
+            targetSale?.customer_name ?? `Receipt #${saleId}`
+          })`,
+          amount_peso: round2(amount),
+          attempts: 0,
+          last_error: null,
+          status: 'pending',
+          payload: {
+            kind: 'credit_payment',
+            sale_id: saleId,
+            amount: round2(amount),
+            payment_method: method,
+            notes,
+          },
+        };
+        const currentQ = await loadOfflineQueueDurable();
+        await persistQueue([...currentQ, action]);
+        pushToast('info', 'Utang payment saved offline — will auto-sync to cloud.');
+        return;
       }
+
+      commitDemo((prev) =>
+        demoRecordCreditPayment(prev, user, saleId, amount, method, notes)
+      );
       pushToast('success', `Recorded Utang payment via ${method.toUpperCase()}`);
     },
-    [user, mode, refreshSupabase, commitDemo, pushToast]
+    [
+      user,
+      snapshot,
+      mode,
+      connectionState,
+      refreshSupabase,
+      persistQueue,
+      commitDemo,
+      pushToast,
+    ]
+  );
+
+  const settleCreditSale = useCallback(
+    async (saleId: number, method: Exclude<PaymentMethod, 'credit'>) => {
+      if (!user) throw new Error('Not signed in');
+      const targetSale = snapshot.sales.find((s) => s.id === saleId);
+      const remaining = targetSale
+        ? Math.max(0, round2(targetSale.total - (targetSale.amount_paid ?? 0)))
+        : 0;
+
+      if (mode === 'supabase') {
+        const currentlyOffline =
+          connectionState === 'offline' ||
+          (typeof navigator !== 'undefined' && !navigator.onLine);
+        if (!currentlyOffline) {
+          try {
+            await withNetworkTimeout(
+              supabaseSettleCreditSale(saleId, method),
+              CLOUD_MUTATION_TIMEOUT_MS
+            );
+            await refreshSupabase(undefined, true);
+            pushToast('success', `Credit sale settled via ${method.toUpperCase()}`);
+            return;
+          } catch (err) {
+            if (!isConnectivityError(err)) throw err;
+            setConnectionState('offline');
+          }
+        }
+        if (remaining > 0) {
+          await recordCreditPayment(saleId, remaining, method, 'Full balance settled');
+          return;
+        }
+      } else {
+        commitDemo((prev) => demoSettleCreditSale(prev, user, saleId, method));
+        pushToast('success', `Credit sale settled via ${method.toUpperCase()}`);
+      }
+    },
+    [
+      user,
+      snapshot.sales,
+      mode,
+      connectionState,
+      refreshSupabase,
+      recordCreditPayment,
+      commitDemo,
+      pushToast,
+    ]
   );
 
   const saveShiftClosing = useCallback(
     async (input: SaveShiftClosingInput) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseSaveShiftClosing(input);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseSaveShiftClosing(input),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) => demoSaveShiftClosing(prev, user, input));
       }
@@ -861,8 +1466,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (input: NewProductInput) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseCreateProduct(input);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseCreateProduct(input),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) => demoCreateProduct(prev, user, input));
       }
@@ -890,8 +1498,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     ) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseUpdateProductPricing(productId, updates);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseUpdateProductPricing(productId, updates),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoUpdateProductPricing(prev, user, productId, updates)
@@ -906,8 +1517,11 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     async (staffId: string, role: UserRole, isActive: boolean) => {
       if (!user) throw new Error('Not signed in');
       if (mode === 'supabase') {
-        await supabaseUpdateStaffRole(staffId, role, isActive);
-        await refreshSupabase();
+        await withNetworkTimeout(
+          supabaseUpdateStaffRole(staffId, role, isActive),
+          CLOUD_READ_TIMEOUT_MS
+        );
+        await refreshSupabase(undefined, true);
       } else {
         commitDemo((prev) =>
           demoUpdateStaffRole(prev, user, staffId, role, isActive)
@@ -922,8 +1536,13 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     () => ({
       mode,
       isOnline,
+      connectionState,
+      lastSyncedAt,
       offlineQueue,
       syncOfflineQueue,
+      retryOfflineItem,
+      discardOfflineItem,
+      exportOfflineBackup,
       loading,
       syncing,
       realtimeConnected,
@@ -958,8 +1577,13 @@ export function PosProvider({ children }: { children: React.ReactNode }) {
     [
       mode,
       isOnline,
+      connectionState,
+      lastSyncedAt,
       offlineQueue,
       syncOfflineQueue,
+      retryOfflineItem,
+      discardOfflineItem,
+      exportOfflineBackup,
       loading,
       syncing,
       realtimeConnected,

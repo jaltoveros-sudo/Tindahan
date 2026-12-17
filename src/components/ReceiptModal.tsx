@@ -53,6 +53,17 @@ export function ReceiptModal({ sale, onClose }: ReceiptModalProps) {
         </div>
 
         <div className="printable-receipt max-h-[70vh] overflow-y-auto px-6 py-5 font-mono text-xs text-slate-800">
+          {sale.receipt_no.startsWith('OFF-') ? (
+            <div className="mb-4 rounded-lg border border-dashed border-amber-400 bg-amber-50 px-3 py-2 text-center text-amber-900">
+              <p className="text-[11px] font-bold tracking-wider uppercase">
+                OFFLINE RECEIPT — PENDING CLOUD SYNC
+              </p>
+              <p className="mt-0.5 text-[10px] opacity-80">
+                Saved safely on device; cloud receipt # will sync automatically.
+              </p>
+            </div>
+          ) : null}
+
           {sale.is_voided ? (
             <div className="mb-4 rounded-lg border-2 border-dashed border-rose-400 bg-rose-50 px-3 py-2 text-center text-rose-800">
               <p className="text-xs font-bold tracking-widest uppercase">
