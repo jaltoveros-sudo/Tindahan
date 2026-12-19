@@ -12,6 +12,7 @@
 html,
 body {
   overflow-x: clip;
+  overscroll-behavior-y: none;
 }
 
 /* Easy-Read Large Text Mode for store owners & counter tablets */

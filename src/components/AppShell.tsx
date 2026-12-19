@@ -388,7 +388,6 @@ export function AppShell() {
     (t) => t.status === 'in_transit'
   ).length;
   const roleMeta = ROLE_META[user.role];
-  const activeNavEntry = NAV_ITEMS.find((i) => i.id === activeTab);
 
   function handleSelectTab(tab: WorkspaceTab) {
     setActiveTab(tab);
@@ -432,7 +431,7 @@ export function AppShell() {
   }
 
   const sidebarContent = (
-    <div className="flex h-full flex-col justify-between border-r border-slate-200/80 bg-white">
+    <div className="flex min-h-full flex-col justify-between border-r border-slate-200/80 bg-white">
       <div className="p-4">
         {/* Clean Minimal Brand Header */}
         <div className="flex items-center justify-between px-1.5 py-1">
@@ -641,34 +640,68 @@ export function AppShell() {
       {/* Mobile Drawer */}
       {mobileMenuOpen ? (
         <div className="no-print fixed inset-0 z-50 flex lg:hidden">
-          <div className="h-dvh w-68 max-w-[85vw] overflow-y-auto">
+          <div className="h-dvh w-72 max-w-[85vw] overflow-y-auto overscroll-contain bg-white shadow-2xl">
             {sidebarContent}
           </div>
           <div
-            className="flex-1 bg-slate-900/30 backdrop-blur-xs"
+            className="flex-1 bg-slate-900/35 backdrop-blur-xs"
             onClick={() => setMobileMenuOpen(false)}
           />
         </div>
       ) : null}
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Mobile Header (Clean Brand + Active Page, No Duplicate Burger) */}
-        <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
-          <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 flex-col pt-[calc(3.5rem+env(safe-area-inset-top))] lg:pt-0">
+        {/* Fixed Mobile Top Bar (Brand + Live Status — Zero Duplicate Page Title) */}
+        <header className="no-print fixed top-0 right-0 left-0 z-40 flex h-[calc(3.5rem+env(safe-area-inset-top))] transform-gpu items-center justify-between gap-2 border-b border-slate-200/90 bg-white px-4 pt-[env(safe-area-inset-top)] select-none lg:hidden">
+          <div className="flex min-w-0 items-center gap-2">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
               <Sprout className="h-4 w-4" />
             </span>
-            <div className="flex min-w-0 items-center gap-2">
+            <span className="text-sm font-semibold tracking-tight text-slate-950">
+              AgriPOS
+            </span>
+            <button
+              type="button"
+              onClick={() => setQueueModalOpen(true)}
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                mode !== 'supabase'
+                  ? 'border-slate-200 bg-slate-50 text-slate-600'
+                  : connectionState === 'offline'
+                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                    : connectionState === 'reconnecting'
+                      ? 'border-sky-200 bg-sky-50 text-sky-700'
+                      : offlineQueue.length > 0
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              }`}
+              aria-label="Inspect connection and saved offline items"
+            >
               <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  activeNavEntry?.dotClass ?? roleMeta.accentClass
+                className={`h-1.5 w-1.5 rounded-full ${
+                  mode !== 'supabase'
+                    ? 'bg-amber-400'
+                    : connectionState === 'offline'
+                      ? 'bg-amber-500'
+                      : connectionState === 'reconnecting'
+                        ? 'animate-pulse bg-sky-500'
+                        : realtimeConnected
+                          ? 'bg-emerald-500'
+                          : 'bg-sky-500'
                 }`}
               />
-              <span className="truncate text-sm font-semibold tracking-tight text-slate-950">
-                {activeNavEntry?.label ?? 'AgriPOS'}
-              </span>
-            </div>
+              {mode !== 'supabase'
+                ? 'Demo'
+                : connectionState === 'offline'
+                  ? offlineQueue.length > 0
+                    ? `Offline (${offlineQueue.length})`
+                    : 'Offline'
+                  : connectionState === 'reconnecting'
+                    ? 'Syncing'
+                    : offlineQueue.length > 0
+                      ? `Pending (${offlineQueue.length})`
+                      : 'Online'}
+            </button>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
@@ -786,10 +819,10 @@ export function AppShell() {
           ) : null}
         </main>
 
-        {/* Thumb-Friendly Mobile & Portrait Tablet Bottom Navigation */}
+        {/* Thumb-Friendly Fixed Mobile & Portrait Tablet Bottom Navigation */}
         <nav
           aria-label="Quick branch navigation"
-          className="no-print fixed right-0 bottom-0 left-0 z-30 flex h-[calc(4rem+env(safe-area-inset-bottom))] items-stretch border-t border-slate-200/90 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden"
+          className="no-print fixed right-0 bottom-0 left-0 z-40 flex h-[calc(4rem+env(safe-area-inset-bottom))] transform-gpu items-stretch border-t border-slate-200/90 bg-white pb-[env(safe-area-inset-bottom)] select-none lg:hidden"
         >
           {allowedNav.slice(0, 4).map((item) => {
             const Icon = item.icon;
