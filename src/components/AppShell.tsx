@@ -9,7 +9,7 @@ import {
   Leaf,
   Lock,
   LogOut,
-  Menu,
+  MoreHorizontal,
   Package,
   Receipt,
   RefreshCw,
@@ -653,27 +653,24 @@ export function AppShell() {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Mobile Header */}
+        {/* Mobile Header (Clean Brand + Active Page, No Duplicate Burger) */}
         <header className="no-print sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
-          <button
-            type="button"
-            onClick={() => setMobileMenuOpen(true)}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-            aria-label="Open navigation"
-          >
-            <Menu className="h-4 w-4" />
-          </button>
-          <div className="flex min-w-0 items-center gap-2">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                activeNavEntry?.dotClass ?? roleMeta.accentClass
-              }`}
-            />
-            <span className="truncate text-sm font-semibold tracking-tight text-slate-900">
-              {activeNavEntry?.label ?? 'AgriPOS'}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+              <Sprout className="h-4 w-4" />
             </span>
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  activeNavEntry?.dotClass ?? roleMeta.accentClass
+                }`}
+              />
+              <span className="truncate text-sm font-semibold tracking-tight text-slate-950">
+                {activeNavEntry?.label ?? 'AgriPOS'}
+              </span>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setHelpOpen(true)}
@@ -825,20 +822,22 @@ export function AppShell() {
               </button>
             );
           })}
-          {allowedNav.length > 4 ? (
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className={`flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
-                allowedNav.slice(4).some((i) => i.id === activeTab)
-                  ? 'font-semibold text-emerald-700'
-                  : 'text-slate-500'
-              }`}
-            >
-              <Menu className="h-5 w-5" />
-              <span>More</span>
-            </button>
-          ) : null}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            className={`relative flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+              allowedNav.slice(4).some((i) => i.id === activeTab)
+                ? 'font-semibold text-emerald-700'
+                : 'text-slate-500'
+            }`}
+            aria-label="Open more menu"
+          >
+            {allowedNav.slice(4).some((i) => i.id === activeTab) ? (
+              <span className="absolute top-0 h-0.5 w-8 rounded-full bg-emerald-600" />
+            ) : null}
+            <MoreHorizontal className="h-5 w-5" />
+            <span>More</span>
+          </button>
         </nav>
       </div>
 
