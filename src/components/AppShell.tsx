@@ -4,7 +4,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ClipboardCheck,
   Cloud,
-  LayoutDashboard,
+  HelpCircle,
+  Home,
   Leaf,
   Lock,
   LogOut,
@@ -13,6 +14,7 @@ import {
   Receipt,
   RefreshCw,
   Sprout,
+  Type,
   Users,
   Warehouse,
   Wheat,
@@ -31,6 +33,7 @@ import { CatalogManager } from '@/components/CatalogManager';
 import { StaffRolesPanel, SupabaseSetupPanel } from '@/components/StaffAndSetup';
 import { ReceiptModal } from '@/components/ReceiptModal';
 import { OfflineQueueModal } from '@/components/OfflineQueueModal';
+import { QuickHelpModal } from '@/components/QuickHelpModal';
 import {
   clearOfflinePin,
   hasOfflinePin,
@@ -48,6 +51,7 @@ import {
 interface NavEntry {
   id: WorkspaceTab;
   label: string;
+  shortLabel: string;
   group: 'operations' | 'management';
   icon: React.ComponentType<{ className?: string }>;
   dotClass?: string;
@@ -56,27 +60,31 @@ interface NavEntry {
 const NAV_ITEMS: NavEntry[] = [
   {
     id: 'dashboard',
-    label: 'Overview',
+    label: 'Home',
+    shortLabel: 'Home',
     group: 'operations',
-    icon: LayoutDashboard,
+    icon: Home,
   },
   {
     id: 'panay',
-    label: 'Panay · Feeds POS',
+    label: 'Panay Feeds',
+    shortLabel: 'Panay',
     group: 'operations',
     icon: Wheat,
     dotClass: 'bg-amber-500',
   },
   {
     id: 'bodega',
-    label: 'Bodega · Warehouse',
+    label: 'Bodega Stock',
+    shortLabel: 'Bodega',
     group: 'operations',
     icon: Warehouse,
     dotClass: 'bg-blue-600',
   },
   {
     id: 'ponte',
-    label: 'Ponte · Vegetables',
+    label: 'Ponte Veggies',
+    shortLabel: 'Ponte',
     group: 'operations',
     icon: Leaf,
     dotClass: 'bg-emerald-600',
@@ -84,34 +92,41 @@ const NAV_ITEMS: NavEntry[] = [
   {
     id: 'sales',
     label: 'Sales & Utang',
+    shortLabel: 'Sales',
     group: 'management',
     icon: Receipt,
   },
   {
     id: 'closing',
-    label: 'Cash Count / Z-Read',
+    label: 'Daily Cash Count',
+    shortLabel: 'Cash',
     group: 'management',
     icon: ClipboardCheck,
   },
   {
     id: 'catalog',
-    label: 'Products & Pricing',
+    label: 'Products & Prices',
+    shortLabel: 'Prices',
     group: 'management',
     icon: Package,
   },
   {
     id: 'staff',
-    label: 'Staff & Roles',
+    label: 'Staff Accounts',
+    shortLabel: 'Staff',
     group: 'management',
     icon: Users,
   },
   {
     id: 'setup',
     label: 'Cloud Sync',
+    shortLabel: 'Sync',
     group: 'management',
     icon: Cloud,
   },
 ];
+
+const LARGE_TEXT_KEY = 'agripos_large_text_v1';
 
 function getInitials(name: string): string {
   const words = name
@@ -148,6 +163,32 @@ export function AppShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [queueModalOpen, setQueueModalOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [largeText, setLargeText] = useState(false);
+
+  // Hydrate Easy-Read Large Text preference
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(LARGE_TEXT_KEY) === '1';
+      setLargeText(saved);
+      document.documentElement.classList.toggle('agripos-large-text', saved);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  function toggleLargeText() {
+    setLargeText((prev) => {
+      const next = !prev;
+      document.documentElement.classList.toggle('agripos-large-text', next);
+      try {
+        window.localStorage.setItem(LARGE_TEXT_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
 
   // Counter Idle Auto-Lock + Offline-Safe 4-Digit Counter PIN
   const [screenLocked, setScreenLocked] = useState(false);
@@ -444,8 +485,8 @@ export function AppShell() {
                   : connectionState === 'reconnecting'
                     ? 'Syncing'
                     : offlineQueue.length > 0
-                      ? `Queue (${offlineQueue.length})`
-                      : 'Cloud'}
+                      ? `Pending (${offlineQueue.length})`
+                      : 'Online'}
             </button>
             <button
               type="button"
@@ -463,7 +504,7 @@ export function AppShell() {
           {opsNav.length > 0 ? (
             <div>
               <p className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                Operations
+                Store Branches
               </p>
               <nav className="space-y-0.5">{opsNav.map(renderNavButton)}</nav>
             </div>
@@ -472,11 +513,39 @@ export function AppShell() {
           {mgmtNav.length > 0 ? (
             <div>
               <p className="mb-1.5 px-2.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                Records &amp; Admin
+                Daily Records
               </p>
               <nav className="space-y-0.5">{mgmtNav.map(renderNavButton)}</nav>
             </div>
           ) : null}
+
+          {/* Quick Easy-Read & Help Controls */}
+          <div className="grid grid-cols-2 gap-1.5 pt-1">
+            <button
+              type="button"
+              onClick={toggleLargeText}
+              className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border text-xs font-medium transition ${
+                largeText
+                  ? 'border-emerald-300 bg-emerald-50 font-semibold text-emerald-800'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+              title="Toggle larger easy-to-read text"
+            >
+              <Type className="h-3.5 w-3.5" />
+              {largeText ? 'Text: Big' : 'Text: A+'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setHelpOpen(true);
+              }}
+              className="flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+            >
+              <HelpCircle className="h-3.5 w-3.5" />
+              Guide
+            </button>
+          </div>
         </div>
       </div>
 
@@ -604,19 +673,30 @@ export function AppShell() {
               {activeNavEntry?.label ?? 'AgriPOS'}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => refresh()}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
-            aria-label="Sync data"
-            title="Sync data"
-          >
-            <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+              aria-label="Open quick guide"
+              title="How to use"
+            >
+              <HelpCircle className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => refresh()}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50"
+              aria-label="Sync data"
+              title="Refresh data"
+            >
+              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
         </header>
 
         <main
-          className={`mx-auto w-full max-w-[1360px] flex-1 px-4 py-6 sm:px-8 sm:py-7 ${
+          className={`mx-auto w-full max-w-[1360px] flex-1 px-4 pt-5 pb-24 sm:px-8 sm:pt-7 lg:pb-8 ${
             receiptSale ? 'no-print' : ''
           }`}
         >
@@ -708,9 +788,66 @@ export function AppShell() {
             <SupabaseSetupPanel />
           ) : null}
         </main>
+
+        {/* Thumb-Friendly Mobile & Portrait Tablet Bottom Navigation */}
+        <nav
+          aria-label="Quick branch navigation"
+          className="no-print fixed right-0 bottom-0 left-0 z-30 flex h-[calc(4rem+env(safe-area-inset-bottom))] items-stretch border-t border-slate-200/90 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md lg:hidden"
+        >
+          {allowedNav.slice(0, 4).map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectTab(item.id)}
+                className={`relative flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+                  active ? 'font-semibold text-slate-950' : 'text-slate-500'
+                }`}
+              >
+                {active ? (
+                  <span className="absolute top-0 h-0.5 w-8 rounded-full bg-emerald-600" />
+                ) : null}
+                <span className="relative">
+                  <Icon
+                    className={`h-5 w-5 ${
+                      active ? 'text-emerald-700' : 'text-slate-400'
+                    }`}
+                  />
+                  {item.id === 'panay' && pendingTransferCount > 0 ? (
+                    <span className="absolute -top-1.5 -right-2.5 rounded-full bg-amber-500 px-1 text-[9px] font-bold text-white">
+                      {pendingTransferCount}
+                    </span>
+                  ) : null}
+                </span>
+                <span className="truncate">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+          {allowedNav.length > 4 ? (
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className={`flex flex-1 flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition ${
+                allowedNav.slice(4).some((i) => i.id === activeTab)
+                  ? 'font-semibold text-emerald-700'
+                  : 'text-slate-500'
+              }`}
+            >
+              <Menu className="h-5 w-5" />
+              <span>More</span>
+            </button>
+          ) : null}
+        </nav>
       </div>
 
       <ReceiptModal sale={receiptSale} onClose={() => setReceiptSale(null)} />
+      <QuickHelpModal
+        open={helpOpen}
+        role={user.role}
+        onClose={() => setHelpOpen(false)}
+      />
       <OfflineQueueModal
         open={queueModalOpen}
         onClose={() => setQueueModalOpen(false)}

@@ -188,7 +188,7 @@ export function SalesHistory({ onViewReceipt }: SalesHistoryProps) {
             Sales &amp; Utang
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Reprint receipts, collect partial or full Utang payments, and audit P&amp;L reports.
+            View past receipts, collect customer Utang payments, and export sales reports.
           </p>
         </div>
         <button

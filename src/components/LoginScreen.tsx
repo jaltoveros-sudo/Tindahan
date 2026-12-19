@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { ArrowRight, Sprout } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, Sprout } from 'lucide-react';
 import { usePos } from '@/components/PosProvider';
 import type { UserRole } from '@/types/pos';
 
@@ -47,6 +47,7 @@ export function LoginScreen() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -118,19 +119,33 @@ export function LoginScreen() {
                   <label className="mb-1.5 block text-xs font-medium text-slate-700">
                     Password
                   </label>
-                  <input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    minLength={6}
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (errorMsg) setErrorMsg(null);
-                    }}
-                    placeholder="••••••••"
-                    className="h-11 w-full rounded-lg border border-slate-200 px-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      minLength={6}
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      placeholder="Enter your password"
+                      className="h-11 w-full rounded-lg border border-slate-200 pr-11 pl-3 text-base text-slate-900 outline-none focus:border-slate-900 sm:h-10 sm:text-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </button>
+                  </div>
                 </div>
                 {errorMsg ? (
                   <p
@@ -143,10 +158,10 @@ export function LoginScreen() {
                 <button
                   type="submit"
                   disabled={busy}
-                  className="flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 sm:h-10"
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-sm font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  {busy ? 'Signing in...' : 'Sign In'}
-                  <ArrowRight className="h-3.5 w-3.5" />
+                  {busy ? 'Signing in...' : 'Sign In to Store'}
+                  <ArrowRight className="h-4 w-4" />
                 </button>
               </form>
             </div>

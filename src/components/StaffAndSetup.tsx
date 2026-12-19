@@ -25,10 +25,10 @@ export function StaffRolesPanel() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-          Staff &amp; Roles
+          Staff Accounts
         </h1>
         <p className="mt-1 text-sm text-slate-500">
-          Manage staff accounts and control which branch each person can access.
+          Choose which branch each staff member can open and turn access on or off.
         </p>
       </div>
 

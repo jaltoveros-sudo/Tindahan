@@ -288,27 +288,36 @@ export function MobileCartBar({
   accent,
   onOpen,
 }: MobileCartBarProps) {
-  const dotColor = accent === 'amber' ? 'bg-amber-400' : 'bg-emerald-400';
+  const dotColor = accent === 'amber' ? 'bg-amber-300' : 'bg-emerald-200';
+  const hasItems = itemCount > 0;
 
   return (
-    <div className="no-print fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200/80 bg-white/95 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md lg:left-64 xl:hidden">
+    <div
+      className={`no-print fixed right-0 bottom-[calc(4rem+env(safe-area-inset-bottom))] left-0 z-30 border-t border-slate-200/80 bg-white/95 px-4 py-2.5 backdrop-blur-md lg:bottom-0 lg:left-64 lg:pb-[max(0.75rem,env(safe-area-inset-bottom))] xl:hidden ${
+        hasItems ? 'block' : 'hidden lg:block'
+      }`}
+    >
       <button
         type="button"
         onClick={onOpen}
-        className="flex min-h-12 w-full items-center justify-between rounded-xl bg-slate-900 px-4 py-3 text-white shadow-sm transition hover:bg-slate-800 active:scale-[0.99]"
+        className={`flex min-h-12 w-full items-center justify-between rounded-xl px-4 py-3 text-white shadow-sm transition active:scale-[0.99] ${
+          hasItems
+            ? 'bg-emerald-600 hover:bg-emerald-700'
+            : 'bg-slate-900 hover:bg-slate-800'
+        }`}
       >
-        <span className="flex items-center gap-2.5 text-sm font-medium">
+        <span className="flex items-center gap-2.5 text-sm font-semibold">
           <span className={`h-2 w-2 rounded-full ${dotColor}`} />
-          <ShoppingBag className="h-4 w-4 text-slate-300" />
+          <ShoppingBag className="h-4 w-4 text-white/90" />
           <span>
             {itemCount === 0
-              ? 'Cart Empty'
-              : `${itemCount} item${itemCount > 1 ? 's' : ''} · Checkout`}
+              ? 'Order Empty'
+              : `${itemCount} item${itemCount > 1 ? 's' : ''} · Review & Pay`}
           </span>
         </span>
-        <span className="flex items-center gap-1.5 text-sm font-semibold tabular-nums">
+        <span className="flex items-center gap-1.5 text-sm font-bold tabular-nums">
           {formatPeso(total)}
-          <ChevronUp className="h-4 w-4 text-slate-400" />
+          <ChevronUp className="h-4 w-4 text-white/80" />
         </span>
       </button>
     </div>

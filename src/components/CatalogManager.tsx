@@ -134,16 +134,16 @@ export function CatalogManager() {
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-            Products &amp; Pricing
+            Products &amp; Prices
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Manage feeds conversion rates (Bodega &amp; Panay) and fresh produce pricing (Ponte).
+            Add new feeds or vegetables and update selling prices anytime.
           </p>
         </div>
         <button
           type="button"
           onClick={() => setShowAdd(true)}
-          className="inline-flex min-h-9 items-center gap-1.5 self-start rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+          className="inline-flex min-h-10 items-center gap-1.5 self-start rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
         >
           <Plus className="h-3.5 w-3.5" />
           Add Product

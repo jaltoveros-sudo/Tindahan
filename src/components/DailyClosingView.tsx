@@ -224,10 +224,10 @@ export function DailyClosingView() {
       <div className="no-print flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-            Cash Count &amp; Z-Reading
+            Daily Cash Count
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Reconcile physical drawer cash, save permanent shift audits, and print your closing slip.
+            Count the money in your cash drawer at closing and save today&apos;s report.
           </p>
         </div>
 
@@ -261,19 +261,19 @@ export function DailyClosingView() {
             type="button"
             disabled={saving}
             onClick={() => void handleSaveClosing()}
-            className="inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+            className="inline-flex min-h-9 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
-            {saving ? 'Saving...' : 'Save Z-Reading'}
+            {saving ? 'Saving...' : "Save Today's Count"}
           </button>
 
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            className="inline-flex min-h-9 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
           >
             <Printer className="h-3.5 w-3.5" />
-            Print Slip
+            Print Report
           </button>
         </div>
       </div>
@@ -459,13 +459,13 @@ export function DailyClosingView() {
                 <div>
                   <p className="text-xs font-semibold">
                     {Math.abs(variance) < 0.01
-                      ? 'Drawer Balanced'
+                      ? 'Exact Match!'
                       : variance > 0
-                        ? 'Cash Overage'
-                        : 'Cash Shortage'}
+                        ? 'Extra Cash in Drawer'
+                        : 'Cash Short'}
                   </p>
                   <p className="text-[11px] tabular-nums opacity-75">
-                    Expected {formatPeso(summary.expectedCashInDrawer)} · Counted{' '}
+                    Expected {formatPeso(summary.expectedCashInDrawer)} · You counted{' '}
                     {formatPeso(actualCashCounted)}
                   </p>
                 </div>
@@ -480,10 +480,10 @@ export function DailyClosingView() {
               type="button"
               disabled={saving}
               onClick={() => void handleSaveClosing()}
-              className="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-slate-900 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+              className="mt-4 flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" />
-              {saving ? 'Saving Shift Audit...' : 'Lock & Save Shift Z-Reading'}
+              {saving ? 'Saving...' : "Save Today's Cash Count"}
             </button>
           </div>
         </div>
@@ -619,10 +619,10 @@ export function DailyClosingView() {
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-sm font-semibold text-slate-900">
-              Saved Shift Closings (Z-Reading Audit Log)
+              Past Cash Counts
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Permanent record of every drawer count and overage/shortage variance.
+              Saved closing records showing expected cash vs. actual cash counted.
             </p>
           </div>
           <span className="text-xs tabular-nums text-slate-400">

@@ -1,7 +1,15 @@
 'use client';
 
 import React, { useMemo } from 'react';
-import { ArrowRight, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  ArrowRight,
+  ClipboardCheck,
+  Leaf,
+  ShieldAlert,
+  ShieldCheck,
+  Truck,
+  Wheat,
+} from 'lucide-react';
 import { usePos } from '@/components/PosProvider';
 import {
   formatDateTime,
@@ -21,7 +29,14 @@ export function OwnerDashboard({
   onNavigate,
   onViewReceipt,
 }: OwnerDashboardProps) {
-  const { snapshot } = usePos();
+  const { snapshot, user } = usePos();
+
+  const greeting = useMemo(() => {
+    const hr = new Date().getHours();
+    if (hr < 12) return 'Good morning';
+    if (hr < 18) return 'Good afternoon';
+    return 'Good evening';
+  }, []);
 
   const metrics = useMemo(() => {
     const productMap = new Map(snapshot.products.map((p) => [p.id, p]));
@@ -253,32 +268,91 @@ export function OwnerDashboard({
 
   return (
     <div className="space-y-7">
-      {/* Editorial Header */}
+      {/* Friendly Greeting Header */}
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-            Overview
+            {greeting}, {user?.full_name.split(' ')[0] || 'Owner'}
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Unified daily performance across Panay, Bodega, and Ponte.
+            Here&apos;s how Panay, Bodega, and Ponte are doing today.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => onNavigate('closing')}
-            className="min-h-9 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
+            className="min-h-10 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-50"
           >
-            Cash Count / Z-Read
+            Daily Cash Count
           </button>
           <button
             type="button"
             onClick={() => onNavigate('panay')}
-            className="min-h-9 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
+            className="min-h-10 whitespace-nowrap rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700"
           >
-            Open POS
+            Start Selling
           </button>
         </div>
+      </div>
+
+      {/* 4 Big 1-Tap Quick Actions for Fast Everyday Use */}
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <button
+          type="button"
+          onClick={() => onNavigate('panay')}
+          className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5 text-left transition hover:border-amber-300 hover:bg-amber-50/30 active:scale-[0.99]"
+        >
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+            <Wheat className="h-5 w-5" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-slate-950">Sell Feeds</p>
+            <p className="truncate text-[11px] text-slate-500">Panay Counter</p>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('ponte')}
+          className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5 text-left transition hover:border-emerald-300 hover:bg-emerald-50/30 active:scale-[0.99]"
+        >
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
+            <Leaf className="h-5 w-5" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-slate-950">Sell Veggies</p>
+            <p className="truncate text-[11px] text-slate-500">Ponte Market</p>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('bodega')}
+          className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5 text-left transition hover:border-blue-300 hover:bg-blue-50/30 active:scale-[0.99]"
+        >
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+            <Truck className="h-5 w-5" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-slate-950">Send Stock</p>
+            <p className="truncate text-[11px] text-slate-500">Bodega Sacks</p>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('closing')}
+          className="flex items-center gap-3 rounded-xl border border-slate-200/80 bg-white p-3.5 text-left transition hover:border-slate-300 hover:bg-slate-50 active:scale-[0.99]"
+        >
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
+            <ClipboardCheck className="h-5 w-5" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-slate-950">Count Cash</p>
+            <p className="truncate text-[11px] text-slate-500">Daily Closing</p>
+          </div>
+        </button>
       </div>
 
       {/* Unified 4-Metric Hairline Strip */}
@@ -289,18 +363,18 @@ export function OwnerDashboard({
             {formatPeso(metrics.combinedTodayRev)}
           </p>
           <p className="mt-1 text-xs text-slate-400">
-            {metrics.panayCount + metrics.ponteCount} transactions
+            {metrics.panayCount + metrics.ponteCount} receipt(s)
           </p>
         </div>
         <div className="bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Est. Gross Profit</p>
+          <p className="text-xs font-medium text-slate-500">Profit Today</p>
           <p className="mt-2 truncate text-lg font-semibold tracking-[-0.02em] tabular-nums text-emerald-700 sm:text-xl lg:text-2xl">
             {formatPeso(metrics.combinedTodayProfit)}
           </p>
-          <p className="mt-1 text-xs text-slate-400">Combined net margin</p>
+          <p className="mt-1 text-xs text-slate-400">Estimated earnings</p>
         </div>
         <div className="bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Bodega Valuation</p>
+          <p className="text-xs font-medium text-slate-500">Bodega Stock Value</p>
           <p className="mt-2 truncate text-lg font-semibold tracking-[-0.02em] tabular-nums text-slate-950 sm:text-xl lg:text-2xl">
             {formatPeso(metrics.bodegaValue)}
           </p>
@@ -314,7 +388,7 @@ export function OwnerDashboard({
             {formatPeso(metrics.unpaidTotal)}
           </p>
           <p className="mt-1 text-xs text-slate-400">
-            {metrics.unpaidCount} open account(s)
+            {metrics.unpaidCount} customer(s) to collect
           </p>
         </div>
       </div>
@@ -466,19 +540,19 @@ export function OwnerDashboard({
               <ShieldCheck className="h-4 w-4 text-emerald-600" />
             )}
             <h3 className="text-sm font-semibold text-slate-900">
-              Audit &amp; Shrinkage Monitor
+              Store Reminders
             </h3>
           </div>
           <span className="text-xs text-slate-400">
             {metrics.riskAlerts.length === 0
-              ? 'All clear'
-              : `${metrics.riskAlerts.length} item(s) to review`}
+              ? 'All good'
+              : `${metrics.riskAlerts.length} to check`}
           </span>
         </div>
 
         {metrics.riskAlerts.length === 0 ? (
           <p className="mt-2 text-xs text-slate-500">
-            No drawer shortages, unusual discounts, excessive spoilage, or overdue Utang alerts detected.
+            Everything looks good — no cash shortages, unusual discounts, or overdue Utang right now.
           </p>
         ) : (
           <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -509,7 +583,7 @@ export function OwnerDashboard({
         <div className="rounded-xl border border-slate-200/80 bg-white p-5 lg:col-span-5">
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-semibold text-slate-900">
-              Reorder Forecast &amp; Watchlist
+              Items Running Low
             </h3>
             <span className="text-xs tabular-nums text-slate-400">
               {metrics.lowStockAlerts.length} item(s)
@@ -518,13 +592,19 @@ export function OwnerDashboard({
           <div className="mt-4 divide-y divide-slate-100">
             {metrics.lowStockAlerts.length === 0 ? (
               <p className="py-8 text-center text-xs text-slate-400">
-                All branches are well-stocked above reorder levels.
+                All branches have plenty of stock right now.
               </p>
             ) : (
               metrics.lowStockAlerts.map((alert, i) => (
-                <div
+                <button
                   key={`${alert.branch}-${alert.productName}-${i}`}
-                  className="flex items-center justify-between gap-3 py-3 text-xs first:pt-1 last:pb-1"
+                  type="button"
+                  onClick={() =>
+                    onNavigate(
+                      alert.branch === 'ponte' ? 'ponte' : 'bodega'
+                    )
+                  }
+                  className="flex w-full items-center justify-between gap-3 py-3 text-left text-xs transition first:pt-1 last:pb-1 hover:bg-slate-50/70"
                 >
                   <div className="flex min-w-0 items-center gap-2.5">
                     <span
@@ -549,7 +629,7 @@ export function OwnerDashboard({
                   <span className="shrink-0 font-semibold tabular-nums text-rose-600">
                     {alert.currentLabel}
                   </span>
-                </div>
+                </button>
               ))
             )}
           </div>

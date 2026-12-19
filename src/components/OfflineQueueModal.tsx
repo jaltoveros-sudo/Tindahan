@@ -71,7 +71,7 @@ export function OfflineQueueModal({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-semibold text-slate-950">
-                Offline Sync Queue
+                Connection &amp; Saved Offline
               </h2>
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
@@ -92,15 +92,15 @@ export function OfflineQueueModal({
                   }`}
                 />
                 {connectionState === 'online'
-                  ? 'Cloud Online'
+                  ? 'Connected Online'
                   : connectionState === 'reconnecting'
                     ? 'Reconnecting...'
-                    : 'Offline Mode'}
+                    : 'Working Offline'}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-500">
-              Stored durably in IndexedDB on this device
-              {lastSyncedAt ? ` · Last synced ${formatDateTime(lastSyncedAt)}` : ''}
+              Offline sales are saved safely on this device
+              {lastSyncedAt ? ` · Last updated ${formatDateTime(lastSyncedAt)}` : ''}
             </p>
           </div>
           <button
@@ -116,7 +116,7 @@ export function OfflineQueueModal({
         {/* Summary Strip */}
         <div className="grid grid-cols-3 gap-px border-b border-slate-100 bg-slate-100 text-center text-xs">
           <div className="bg-white p-3">
-            <p className="text-[11px] text-slate-500">Pending Items</p>
+            <p className="text-[11px] text-slate-500">Waiting to Upload</p>
             <p className="mt-0.5 text-base font-semibold tabular-nums text-slate-950">
               {offlineQueue.length}
             </p>
@@ -128,7 +128,7 @@ export function OfflineQueueModal({
             </p>
           </div>
           <div className="bg-white p-3">
-            <p className="text-[11px] text-slate-500">Conflicts</p>
+            <p className="text-[11px] text-slate-500">Needs Check</p>
             <p
               className={`mt-0.5 text-base font-semibold tabular-nums ${
                 conflictCount > 0 ? 'text-rose-600' : 'text-emerald-700'
@@ -152,17 +152,17 @@ export function OfflineQueueModal({
                 className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 <Download className="h-3.5 w-3.5" />
-                Backup JSON
+                Save Backup File
               </button>
             ) : null}
             <button
               type="button"
               disabled={syncing || offlineQueue.length === 0}
               onClick={() => void syncOfflineQueue(true)}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-40"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? 'Syncing...' : 'Sync All Now'}
+              {syncing ? 'Uploading...' : 'Upload All Now'}
             </button>
           </div>
         </div>

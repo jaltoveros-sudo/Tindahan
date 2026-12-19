@@ -3,12 +3,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Banknote,
+  BookOpen,
   Calculator,
   Minus,
   Plus,
   Scale,
   Search,
   ShoppingBag,
+  Smartphone,
   Trash2,
   X,
 } from 'lucide-react';
@@ -489,8 +492,17 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
       {/* 2-Line POS Ticket Rows */}
       <div className="max-h-72 divide-y divide-slate-100 overflow-y-auto px-5">
         {cart.length === 0 ? (
-          <div className="py-12 text-center text-xs text-slate-400">
-            Tap weight presets or Weigh to add produce.
+          <div className="space-y-2 py-10 text-center">
+            <p className="text-xs font-semibold text-slate-700">
+              Basket is empty
+            </p>
+            <p className="text-xs leading-relaxed text-slate-400">
+              1. Tap any vegetable on the left
+              <br />
+              2. Pick Cash, GCash, or Utang
+              <br />
+              3. Tap Complete Sale to print receipt
+            </p>
           </div>
         ) : (
           cart.map((item) => (
@@ -619,16 +631,16 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-200/60 p-1">
           {(
             [
-              ['cash', 'Cash'],
-              ['gcash', 'GCash'],
-              ['credit', 'Utang'],
+              ['cash', 'Cash', Banknote],
+              ['gcash', 'GCash', Smartphone],
+              ['credit', 'Utang', BookOpen],
             ] as const
-          ).map(([m, label]) => (
+          ).map(([m, label, Icon]) => (
             <button
               key={m}
               type="button"
               onClick={() => setPaymentMethod(m)}
-              className={`min-h-9 rounded-md text-xs font-medium transition ${
+              className={`inline-flex min-h-10 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition ${
                 paymentMethod === m
                   ? m === 'credit'
                     ? 'bg-rose-600 font-semibold text-white shadow-2xs'
@@ -636,6 +648,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
+              <Icon className="h-3.5 w-3.5" />
               {label}
             </button>
           ))}
@@ -693,14 +706,16 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
               ))}
             </div>
             {cashShortBy > 0 ? (
-              <div className="flex justify-between rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs font-medium tabular-nums text-amber-800">
-                <span>Still needed</span>
-                <span>{formatPeso(cashShortBy)}</span>
+              <div className="flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs font-semibold tabular-nums text-amber-900">
+                <span>Still needed (Kulang)</span>
+                <span className="text-sm">{formatPeso(cashShortBy)}</span>
               </div>
             ) : (
-              <div className="flex justify-between rounded-lg border border-emerald-200/70 bg-emerald-50/60 px-3 py-2 text-xs font-semibold tabular-nums text-emerald-800">
-                <span>Change</span>
-                <span>{formatPeso(changeAmount)}</span>
+              <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs font-semibold tabular-nums text-emerald-900">
+                <span>Change (Sukli)</span>
+                <span className="text-base font-bold text-emerald-700">
+                  {formatPeso(changeAmount)}
+                </span>
               </div>
             )}
           </div>
@@ -717,11 +732,17 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
         <button
           type="submit"
           disabled={!canSubmit}
-          className="min-h-11 w-full rounded-xl bg-slate-900 py-2.5 text-sm font-semibold tabular-nums text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-35"
+          className={`min-h-12 w-full rounded-xl py-3 text-sm font-bold tabular-nums text-white shadow-xs transition disabled:cursor-not-allowed disabled:opacity-35 ${
+            paymentMethod === 'credit'
+              ? 'bg-rose-600 hover:bg-rose-700'
+              : 'bg-emerald-600 hover:bg-emerald-700'
+          }`}
         >
           {submitting
-            ? 'Processing...'
-            : `Complete Ponte Sale · ${formatPeso(total)}`}
+            ? 'Saving sale...'
+            : paymentMethod === 'credit'
+              ? `Save Utang · ${formatPeso(total)}`
+              : `Complete Sale · ${formatPeso(total)}`}
         </button>
         <p className="hidden text-center text-[10px] text-slate-400 xl:block">
           <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 text-slate-600">/</kbd>{' '}
@@ -741,11 +762,11 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-600" />
             <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-              Ponte · Vegetables POS
+              Ponte Vegetables Counter
             </h1>
           </div>
           <p className="mt-1 text-sm text-slate-500">
-            Weight and bundle counter, daily market price updates, and spoilage log.
+            Tap any vegetable to weigh, sell, or update today&apos;s prices.
           </p>
         </div>
 
@@ -759,7 +780,7 @@ export function PonteVegetablesPos({ onSaleComplete }: PonteVegetablesPosProps) 
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            POS Counter
+            Sell Veggies
           </button>
           <button
             type="button"

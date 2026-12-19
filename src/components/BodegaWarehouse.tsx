@@ -223,20 +223,20 @@ export function BodegaWarehouse() {
           <div className="flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-blue-600" />
             <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-950">
-              Bodega · Warehouse
+              Bodega Stock
             </h1>
           </div>
           <p className="mt-1 text-sm text-slate-500">
-            Bulk feeds stock, supplier deliveries, and transfers to Panay.
+            Receive supplier deliveries, count sacks, and send stock to Panay.
           </p>
         </div>
 
         <div className="inline-flex max-w-full shrink-0 self-start overflow-x-auto rounded-lg bg-slate-200/70 p-0.5 text-xs">
           {(
             [
-              ['stock', 'Inventory'],
+              ['stock', 'Stock List'],
               ['transfers', `Transfers (${snapshot.transfers.length})`],
-              ['ledger', 'Audit Ledger'],
+              ['ledger', 'Stock History'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -481,24 +481,24 @@ export function BodegaWarehouse() {
                             onClick={() => setStockInProduct(p)}
                             className="min-h-8 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-slate-400 hover:text-slate-950"
                           >
-                            + Stock In
+                            + Receive
                           </button>
                           <button
                             type="button"
                             onClick={() => openAuditModal(p)}
                             className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-slate-400 hover:text-slate-950"
-                            title="Cycle Count or Torn Sack"
+                            title="Count Sacks or Report Damaged Bag"
                           >
                             <ClipboardCheck className="h-3.5 w-3.5" />
-                            Audit
+                            Count
                           </button>
                           <button
                             type="button"
                             disabled={bodegaSacks <= 0}
                             onClick={() => setTransferProduct(p)}
-                            className="min-h-8 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-35"
+                            className="min-h-8 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-35"
                           >
-                            To Panay
+                            Send to Panay
                           </button>
                         </div>
                       </td>
